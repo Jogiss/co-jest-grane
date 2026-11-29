@@ -11,12 +11,13 @@ import { MovieSuggestion, GameSuggestion, searchMoviesDebounced } from '../utils
 import { searchGamesLocalDebounced, preloadGameSuggestions } from '../utils/gameSuggestions';
 import { SongSuggestion, searchSongsDebounced, preloadSongSuggestions } from '../utils/songSearch';
 import { COUNTRIES, COUNTRY_CONTINENTS } from '../data/countries';
-import { syncPeriodScores, fetchTopScores, fetchMyRank, computeLocalPeriodPoints, computePeriodPointsFor, getPeriodLabel, getPastPeriods, getPeriodKeys, recordDailyReward, type PeriodType, type TopEntry } from '../utils/periodLeaderboard';
+import { syncPeriodScores, fetchTopScores, fetchMyRank, computeLocalPeriodPoints, computePeriodPointsFor, getPastPeriods, getMonthKey, recordDailyReward, type TopEntry } from '../utils/periodLeaderboard';
 import PlayerProfile from './PlayerProfile';
 import { AuthProvider, useAuth } from '../contexts/AuthContext';
 import AuthModal from './AuthModal';
-import MultiplayerMode from './MultiplayerMode';
+
 import CommunityEvents from './CommunityEvents';
+import ChristmasOverlay, { type ChristmasConfig, type ChristmasQuiz, type ChristmasQuizTab, type ChristmasDoor } from './ChristmasOverlay';
 
 type GameView = 'menu' | 'mode_select' | 'category_select' | 'calendar' | 'playing' | 'result';
 type Theme = 'indigo' | 'emerald' | 'rose' | 'amber' | 'cyan' | 'purple' | 'red' | 'lime' | 'sky' | 'pink' | 'orange' | 'teal';
@@ -56,9 +57,7 @@ const GameAppInner: React.FC = () => {
   const [theme, setTheme] = useState<Theme>('indigo');
   const [showSettings, setShowSettings] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [showMultiplayer, setShowMultiplayer] = useState(() => {
-    try { const params = new URLSearchParams(window.location.search); return !!params.get('join'); } catch { return false; }
-  });
+
   const [showWelcome, setShowWelcome] = useState(() => {
     try { return !localStorage.getItem('mm_welcomed'); } catch { return true; }
   });
@@ -124,9 +123,21 @@ const GameAppInner: React.FC = () => {
   // Lekki ranking okresowy (1 wiersz/gracz/okres) — zastąpił ciężki globalny ranking
   const [activeModal, setActiveModal] = useState<'none' | 'tos' | 'privacy' | 'contact' | 'howtoplay' | 'feedback' | 'leaderboard'>('none');
   const [topPlayers, setTopPlayers] = useState<TopEntry[]>([]);
-  const [leaderboardTab, setLeaderboardTab] = useState<PeriodType>('week');
   const [boardPeriod, setBoardPeriod] = useState<string>('');
+  // TRYB MINIMALNY — ukrywa poboczne panele (szczególnie przydatne na telefonie)
+  const [cleanMode, setCleanMode] = useState<boolean>(() => {
+    try { return localStorage.getItem('mm_clean_ui') === '1'; } catch { return false; }
+  });
+  const toggleCleanMode = () => {
+    setCleanMode(prev => {
+      const next = !prev;
+      try { localStorage.setItem('mm_clean_ui', next ? '1' : '0'); } catch {}
+      return next;
+    });
+    audioEngine.playUiClick();
+  };
   const [myPeriodRank, setMyPeriodRank] = useState<number | null>(null);
+  const [menuRank, setMenuRank] = useState<number | null>(null);
   const [loadingBoard, setLoadingBoard] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
   const [pinnedAchievements, setPinnedAchievements] = useState<string[]>(() => {
@@ -173,6 +184,12 @@ const GameAppInner: React.FC = () => {
   const [achievementPopup, setAchievementPopup] = useState<{ name: string, icon: string } | null>(null);
   const [onlinePlayers, setOnlinePlayers] = useState(1);
   const [ankietaLink, setAnkietaLink] = useState<string | null>(null);
+  // ŚWIĄTECZNA NAKŁADKA — sterowana z Supabase (tabela christmas_mode)
+  const [xmasConfig, setXmasConfig] = useState<ChristmasConfig | null>(null);
+  const [xmasQuizzes, setXmasQuizzes] = useState<ChristmasQuiz[]>([]);
+  const [xmasQuizTabs, setXmasQuizTabs] = useState<ChristmasQuizTab[]>([]);
+  const [xmasDoors, setXmasDoors] = useState<ChristmasDoor[]>([]);
+  const [showXmas, setShowXmas] = useState(false);
 
   // ZMIANA: punkty liczone lokalnie z completedDays (zamiast leaderboard_view)
   const playerPoints = React.useMemo(() => {
@@ -313,44 +330,42 @@ const GameAppInner: React.FC = () => {
     [completedDays]
   );
 
-  // Punkty na mojej karcie — zależnie od wybranego okresu (bieżący/archiwum)
-  const myShownPoints = (tab: PeriodType) => {
-    const keys = getPeriodKeys();
-    const curKey = tab === 'week' ? keys.week : keys.month;
+  // Punkty na mojej karcie — zależnie od wybranego miesiąca (bieżący/archiwum)
+  const myShownPoints = () => {
+    const curKey = getMonthKey();
     const key = boardPeriod || curKey;
     if (key === curKey) {
       return Math.max(
-        tab === 'week' ? myPeriodPoints.week.points : myPeriodPoints.month.points,
+        myPeriodPoints.month.points,
         topPlayers.find(p => p.user_id === userId)?.points ?? 0
       );
     }
-    return computePeriodPointsFor(tab, key, completedDays).points;
+    return computePeriodPointsFor(key, completedDays).points;
   };
 
-  const loadLeaderboard = React.useCallback(async (tab: PeriodType, periodKey?: string) => {
+  const loadLeaderboard = React.useCallback(async (periodKey?: string) => {
     setLoadingBoard(true);
-    const keys = getPeriodKeys();
-    const key = periodKey ?? (tab === 'week' ? keys.week : keys.month);
-    const isCurrent = key === (tab === 'week' ? keys.week : keys.month);
-    // synchronizuj swój wynik tylko dla bieżącego okresu
+    const curKey = getMonthKey();
+    const key = periodKey ?? curKey;
+    const isCurrent = key === curKey;
+    // synchronizuj swój wynik tylko dla bieżącego miesiąca
     if (isCurrent) await syncPeriodScores(userIdRef.current, nicknameRef.current, completedDays, true).catch(() => {});
-    const top = await fetchTopScores(tab, 10, key);
+    const top = await fetchTopScores(15, key);
     setTopPlayers(top);
     const local = isCurrent
-      ? (tab === 'week' ? myPeriodPoints.week.points : myPeriodPoints.month.points)
-      : computePeriodPointsFor(tab, key, completedDays).points;
+      ? myPeriodPoints.month.points
+      : computePeriodPointsFor(key, completedDays).points;
     const fromBoard = top.find(p => p.user_id === userIdRef.current)?.points ?? 0;
-    const mine = Math.max(local, fromBoard);
-    setMyPeriodRank(await fetchMyRank(tab, mine, key));
+    const rank = await fetchMyRank(Math.max(local, fromBoard), key);
+    setMyPeriodRank(rank);
+    if (isCurrent) setMenuRank(rank);
     setLoadingBoard(false);
   }, [myPeriodPoints, completedDays]);
 
-  const openLeaderboard = (tab: PeriodType = leaderboardTab) => {
-    setLeaderboardTab(tab);
-    const keys = getPeriodKeys();
-    setBoardPeriod(tab === 'week' ? keys.week : keys.month);
+  const openLeaderboard = () => {
+    setBoardPeriod(getMonthKey());
     setActiveModal('leaderboard');
-    void loadLeaderboard(tab);
+    void loadLeaderboard();
   };
 
   useEffect(() => {
@@ -389,11 +404,15 @@ const GameAppInner: React.FC = () => {
     }
     const newCompletedDays = { ...completedDays, [dayKey]: { status, attempt: currentAttempt, history: currentHistory, feedback: status !== 'playing' ? { title: true, artist: true } : currentFeedback, partialPoints: partialPts, ts: Date.now() } };
     await updateProgress({ stats: newStats, completedDays: newCompletedDays });
-    // Ranking okresowy: wysyłamy po zakończonej grze i odświeżamy TOP 10
+    // Ranking okresowy: wysyłamy po zakończonej grze i odświeżamy TOP 15
     if (status !== 'playing') {
       void syncPeriodScores(userIdRef.current, nicknameRef.current, newCompletedDays, true)
-        .then(() => fetchTopScores('week', 10))
-        .then(setTopPlayers)
+        .then(() => fetchTopScores(15))
+        .then(top => {
+          setTopPlayers(top);
+          const pts = computePeriodPointsFor(getMonthKey(), newCompletedDays).points;
+          return fetchMyRank(pts).then(setMenuRank);
+        })
         .catch(() => {});
     }
   };
@@ -454,7 +473,7 @@ const GameAppInner: React.FC = () => {
     };
     fetchGlobalAlert();
     // Lekki ranking: jedno zapytanie o TOP 10 tygodnia przy starcie
-    fetchTopScores('week', 10).then(setTopPlayers).catch(() => {});
+    fetchTopScores(15).then(setTopPlayers).catch(() => {});
     preloadSongSuggestions(); preloadGameSuggestions();
     const fetchEvents = async () => {
       try {
@@ -482,6 +501,29 @@ const GameAppInner: React.FC = () => {
       } catch (e) { console.error('Ankieta error:', e); }
     };
     fetchAnkieta();
+    // Świąteczna nakładka — 1 lekkie zapytanie; reszta tylko gdy włączona
+    const fetchChristmas = async () => {
+      try {
+        const { data: cfg } = await supabase
+          .from('christmas_mode')
+          .select('aktywny, title, subtitle, event_slug, allow_preview')
+          .eq('aktywny', true)
+          .limit(1)
+          .maybeSingle();
+        if (!cfg) return;
+        setXmasConfig(cfg as ChristmasConfig);
+        setShowXmas(true);
+        const [{ data: doors }, { data: quizzes }, { data: tabs }] = await Promise.all([
+          supabase.from('christmas_doors').select('id, day, label, title, artist, audio_url, youtube_url, preview_start, category, event_slug, song_id').order('day'),
+          supabase.from('christmas_quizzes').select('id, title, description, youtube_url, thumbnail_url, emoji, order_index, category').eq('aktywny', true).order('order_index'),
+          supabase.from('christmas_quiz_tabs').select('id, name, emoji, playlist_url, order_index').eq('aktywny', true).order('order_index'),
+        ]);
+        if (doors) setXmasDoors(doors as ChristmasDoor[]);
+        if (quizzes) setXmasQuizzes(quizzes as ChristmasQuiz[]);
+        if (tabs) setXmasQuizTabs(tabs as ChristmasQuizTab[]);
+      } catch {}
+    };
+    fetchChristmas();
     setTimeout(() => checkNewAchievements(), 3000);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -496,8 +538,12 @@ const GameAppInner: React.FC = () => {
     didInitialSyncRef.current = true;
     const t = setTimeout(() => {
       void syncPeriodScores(userId, nickname, completedDays, true)
-        .then(() => fetchTopScores('week', 10))
-        .then(setTopPlayers)
+        .then(() => fetchTopScores(15))
+        .then(top => {
+          setTopPlayers(top);
+          const pts = computePeriodPointsFor(getMonthKey(), completedDays).points;
+          return fetchMyRank(pts).then(setMenuRank);
+        })
         .catch(() => {});
     }, 2500);
     return () => clearTimeout(t);
@@ -646,8 +692,9 @@ const GameAppInner: React.FC = () => {
   };
 
   const clearEventState = () => { eventLoadRequestRef.current++; activeEventContextSlugRef.current = ''; activeEventNameRef.current = ''; setActiveEventSlug(null); setActiveEventName(''); setActiveEventNum(1); setEventSongs([]); activeEventSongsRef.current = []; };
-  const exitToMenu = () => { stopMusic(); stopResultPlayer(); destroyYtPlayer(); audioEngine.playUiClick(); clearEventState(); setView('menu'); };
+  const exitToMenu = () => { stopMusic(); stopResultPlayer(); destroyYtPlayer(); audioEngine.playUiClick(); fromXmasRef.current = false; clearEventState(); setView('menu'); };
   const pendingCommunityEventRef = React.useRef<string | null>(null);
+  const fromXmasRef = React.useRef(false);
 
   // Opens creator event detail with a FRESH song load.
   // (Fix: goToCalendar used to clear eventSongs but leave selectedEvent set → "Wyzwania pojawią się wkrótce!")
@@ -675,6 +722,13 @@ const GameAppInner: React.FC = () => {
       clearEventState();
       setView('menu');
       setShowCommunity(true);
+    }
+    else if (activeEventSlug === 'xmas' || fromXmasRef.current) {
+      // Wyzwanie z kalendarza adwentowego → wracamy do świątecznej nakładki
+      fromXmasRef.current = false;
+      clearEventState();
+      setView('menu');
+      setShowXmas(true);
     }
     else if (activeEventSlug) {
       // Wracamy do TEGO SAMEGO eventu twórcy ze świeżym załadowaniem wyzwań
@@ -968,7 +1022,8 @@ const GameAppInner: React.FC = () => {
   };
 
   const startDailyGame = (date: string) => {
-    if (navCooldown) return; setNavCooldown(true); setTimeout(() => setNavCooldown(false), 800);
+    if (navCooldown) return;
+    fromXmasRef.current = false; setNavCooldown(true); setTimeout(() => setNavCooldown(false), 800);
     clearEventState();
     stopMusic(); stopResultPlayer(); destroyYtPlayer(); audioEngine.stopAll(); setGameStatus('playing'); setAttempt(0); setHistory([]); setGuessTitle(''); setGuessArtist(''); setFeedback({ title: false, artist: false }); setPartialPointsEarned(0); setCloseHint({ show: false, type: null }); setShowSuggestions(false); setSpotifySuggestions([]); setErrorMessage(null);
     const dailySong = songs.find(s => (s.date === date || (!s.date && date === new Date().toISOString().split('T')[0])) && s.category === currentCategory && s.mode === gameMode);
@@ -1099,6 +1154,11 @@ const GameAppInner: React.FC = () => {
                   <h3 className="text-white/40 text-xs font-bold uppercase tracking-widest mb-3">Kolorystyka</h3>
                   <div className="grid grid-cols-4 gap-3">{(['indigo','emerald','rose','amber','cyan','purple','red','lime','sky','pink','orange','teal'] as Theme[]).map(t => (<button key={t} onClick={() => setTheme(t)} className={`h-12 rounded-xl transition-all border-2 ${theme === t ? 'border-white scale-110 shadow-lg' : 'border-transparent opacity-60 hover:opacity-100'} ${themeConfig[t].primary}`} />))}</div>
                 </section>
+                <section>
+                  <h3 className="text-white/40 text-xs font-bold uppercase tracking-widest mb-3">Wygląd strony</h3>
+                  <button onClick={toggleCleanMode} className={`w-full py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border flex items-center justify-center gap-2 ${cleanMode ? 'bg-green-500/10 border-green-500/20 text-green-400' : 'bg-white/5 border-white/10 text-white/50'}`}>{cleanMode ? '📱 Tryb minimalny WŁĄCZONY' : '🖥️ Tryb pełny (wszystko widoczne)'}</button>
+                  <p className="text-white/30 text-[9px] mt-2 text-center">Ukrywa panele boczne: Top miesiąca, aktualności, moje projekty, ikony social, licznik graczy online, napis ALPHA, licznik gier oraz przyciski na dole. Idealne na telefon.</p>
+                </section>
                 <section><button onClick={toggleStatsPanel} className={`w-full py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border ${showStatsPanel ? 'bg-green-500/10 border-green-500/20 text-green-400' : 'bg-red-500/10 border-red-500/20 text-red-400'}`}>{showStatsPanel ? 'Licznik gier widoczny' : 'Licznik gier ukryty'}</button></section>
                 <section>
                   <h3 className="text-white/40 text-xs font-bold uppercase tracking-widest mb-3">Konto</h3>
@@ -1121,7 +1181,7 @@ const GameAppInner: React.FC = () => {
           </motion.div>
         )}
         {showAuthModal && <AuthModal isOpen={showAuthModal} onClose={() => setShowAuthModal(false)} theme={currentTheme} />}
-        {showMultiplayer && <MultiplayerMode userId={userId} nickname={nickname} theme={currentTheme} onClose={() => setShowMultiplayer(false)} />}
+
         {showCommunity && <CommunityEvents isOpen={showCommunity} onClose={() => { setShowCommunity(false); pendingCommunityEventRef.current = null; }} userId={userId} nickname={nickname} isAdmin={!!user && (user.email === 'jogisek@interia.pl' || user.email === 'kamillejzak@interia.pl')} theme={currentTheme} initialEventId={pendingCommunityEventRef.current} onInitialEventHandled={() => { pendingCommunityEventRef.current = null; }}
           onPlayEvent={(communityEvent, specificSong, _specificIndex, allSongs) => {
             if (navCooldown) return;
@@ -1158,6 +1218,63 @@ const GameAppInner: React.FC = () => {
             })();
           }}
         />}
+        {showXmas && xmasConfig && (
+          <ChristmasOverlay
+            config={xmasConfig}
+            quizzes={xmasQuizzes}
+            quizTabs={xmasQuizTabs}
+            doors={xmasDoors}
+            completedDays={completedDays}
+            onClose={() => setShowXmas(false)}
+            onOpenDay={async (door) => {
+              const xmasName = xmasConfig.title || 'Kalendarz adwentowy';
+              fromXmasRef.current = true;
+              // WARIANT A: wszystko wpisane wprost w christmas_doors
+              if (door.title) {
+                const list = xmasDoors
+                  .filter(d => d.title)
+                  .sort((a, b) => a.day - b.day)
+                  .map(d => ({
+                    id: d.id,
+                    title: d.title,
+                    artist: d.artist || '',
+                    category: d.category || 'polskie',
+                    audio_url: d.audio_url || '',
+                    youtube_url: d.youtube_url || undefined,
+                    preview_start: d.preview_start ?? 0,
+                    label: d.label || `Okienko #${d.day}`,
+                  }));
+                activeEventContextSlugRef.current = 'xmas';
+                activeEventNameRef.current = xmasName;
+                setEventSongs(list as any);
+                activeEventSongsRef.current = list;
+                setShowXmas(false);
+                const target = list.find(s => s.id === door.id);
+                if (target) startEventGame('xmas', target, door.day, xmasName);
+                return;
+              }
+              // WARIANT B: piosenka wskazana z event_songs
+              const slug = door.event_slug || xmasConfig.event_slug;
+              if (!slug || !door.song_id) return;
+              try {
+                const { data } = await supabase
+                  .from('event_songs')
+                  .select('*')
+                  .eq('event_slug', slug)
+                  .order('date', { ascending: true });
+                if (!data || data.length === 0) return;
+                const target = data.find((s: any) => String(s.id) === String(door.song_id));
+                if (!target) return;
+                activeEventContextSlugRef.current = slug;
+                activeEventNameRef.current = xmasName;
+                setEventSongs(data);
+                activeEventSongsRef.current = data;
+                setShowXmas(false);
+                startEventGame(slug, target, door.day, xmasName);
+              } catch {}
+            }}
+          />
+        )}
         {showEvents && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[100] bg-slate-950 bg-[radial-gradient(circle_at_top,_var(--tw-gradient-stops))] from-yellow-950/30 via-slate-950 to-black overflow-y-auto">
             <div className="min-h-screen flex flex-col items-center py-8 px-4">
@@ -1299,22 +1416,17 @@ const GameAppInner: React.FC = () => {
               {activeModal === 'leaderboard' && (
                 <div className="space-y-5">
                   <div className="text-center">
-                    <h2 className="text-3xl font-black text-white uppercase">🏆 TOP 10</h2>
-                    <p className="text-white/40 text-xs mt-1">Ranking resetuje się co {leaderboardTab === 'week' ? 'tydzień' : 'miesiąc'} — każdy ma szansę!</p>
-                  </div>
-                  <div className="flex justify-center gap-2">
-                    {(['week', 'month'] as const).map(t => (
-                      <button key={t} onClick={() => { setLeaderboardTab(t); const k = getPeriodKeys(); setBoardPeriod(t === 'week' ? k.week : k.month); void loadLeaderboard(t); }} className={`px-5 py-2 rounded-xl font-bold text-sm transition-all ${leaderboardTab === t ? `${currentTheme.primary} text-white` : 'bg-white/10 text-white/50 hover:bg-white/20'}`}>{t === 'week' ? '📅 Tydzień' : '🗓️ Miesiąc'}</button>
-                    ))}
+                    <h2 className="text-3xl font-black text-white uppercase">🏆 TOP 15</h2>
+                    <p className="text-white/40 text-xs mt-1">Ranking resetuje się co miesiąc — każdy ma szansę!</p>
                   </div>
 
-                  {/* ARCHIWUM: wybór okresu (bieżący + 6 poprzednich) */}
+                  {/* ARCHIWUM: wybór miesiąca (bieżący + 6 poprzednich) */}
                   {(() => {
-                    const periods = getPastPeriods(leaderboardTab, 6);
+                    const periods = getPastPeriods(6);
                     const selected = periods.find(o => o.key === boardPeriod) ?? periods[0];
                     return (
                       <div className="flex flex-col items-center gap-1.5">
-                        <select value={selected?.key ?? ''} onChange={e => { setBoardPeriod(e.target.value); void loadLeaderboard(leaderboardTab, e.target.value); }} className="bg-slate-800 border border-white/10 rounded-xl px-3 py-2 text-white text-xs font-bold focus:outline-none cursor-pointer max-w-full">
+                        <select value={selected?.key ?? ''} onChange={e => { setBoardPeriod(e.target.value); void loadLeaderboard(e.target.value); }} className="bg-slate-800 border border-white/10 rounded-xl px-3 py-2 text-white text-xs font-bold focus:outline-none cursor-pointer max-w-full">
                           {periods.map(o => (<option key={o.key} value={o.key}>{o.label}{o.current ? ' — na żywo' : ' — zakończony'}</option>))}
                         </select>
                         {selected && (selected.current
@@ -1328,10 +1440,10 @@ const GameAppInner: React.FC = () => {
                     <div className={`w-11 h-11 rounded-full ${currentTheme.primary} flex items-center justify-center text-white font-black shrink-0`}>{(nickname || '?').charAt(0).toUpperCase()}</div>
                     <div className="flex-1 min-w-0">
                       <p className="text-white font-bold text-sm truncate">{nickname}</p>
-                      <p className="text-white/40 text-[10px]">{myShownPoints(leaderboardTab) > 0 ? (myPeriodRank ? `Twoje miejsce: #${myPeriodRank}` : 'Liczenie miejsca...') : 'Zagraj, aby wejść do rankingu!'}</p>
+                      <p className="text-white/40 text-[10px]">{myShownPoints() > 0 ? (myPeriodRank ? `Twoje miejsce: #${myPeriodRank}` : 'Liczenie miejsca...') : 'Zagraj, aby wejść do rankingu!'}</p>
                     </div>
                     <div className="text-right shrink-0">
-                      <p className="text-2xl font-black text-white leading-none">{myShownPoints(leaderboardTab).toLocaleString()}</p>
+                      <p className="text-2xl font-black text-white leading-none">{myShownPoints().toLocaleString()}</p>
                       <p className="text-[8px] uppercase font-black text-white/30">pkt</p>
                     </div>
                   </div>
@@ -1400,26 +1512,26 @@ const GameAppInner: React.FC = () => {
           <button onClick={openProfile} className={`p-3 ${currentTheme.primary} hover:opacity-90 rounded-2xl border border-white/10 transition-all text-white shadow-lg`}><User size={24} /></button>
           <button onClick={() => setShowAuthModal(true)} className={`p-3 ${user ? 'bg-green-600' : 'bg-white/5'} hover:opacity-90 rounded-2xl border border-white/10 transition-all text-white shadow-lg`}>{user ? <Cloud size={24} /> : <LogIn size={24} />}</button>
         </div>
-        <div className="flex items-center gap-1.5 px-3 py-1.5 bg-black/40 backdrop-blur-md rounded-xl border border-white/10"><span className="relative flex h-2 w-2"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span><span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span></span><span className="text-[10px] font-bold text-white/50">{onlinePlayers + 10} graczy online</span></div>
+        {!cleanMode && <div className="flex items-center gap-1.5 px-3 py-1.5 bg-black/40 backdrop-blur-md rounded-xl border border-white/10"><span className="relative flex h-2 w-2"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span><span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span></span><span className="text-[10px] font-bold text-white/50">{onlinePlayers + 10} graczy online</span></div>}
         {/* Social media icons */}
-        <div className="flex gap-2">
+        {!cleanMode && <div className="flex gap-2">
           <a href="https://www.tiktok.com/@co_jest_grane_pl" target="_blank" rel="noopener noreferrer" className="p-2 bg-black/40 backdrop-blur-md border border-white/10 rounded-xl hover:bg-white/10 transition-all text-white/40 hover:text-cyan-400"><svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><path d="M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.9-.32-1.98-.23-2.8.2-1.2.64-1.81 1.92-1.85 3.22-.03.81.3 1.63.84 2.22.69.73 1.76 1.03 2.72.91 1.05-.1 1.99-.73 2.47-1.66.47-.93.46-2.04.46-3.07V.02z"/></svg></a>
           <a href="https://www.youtube.com/@co_jest_grane_pl/featured" target="_blank" rel="noopener noreferrer" className="p-2 bg-black/40 backdrop-blur-md border border-white/10 rounded-xl hover:bg-white/10 transition-all text-white/40 hover:text-red-500"><svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg></a>
-        </div>
+        </div>}
       </div>
 
-      {/* Back to menu button - visible during result, positioned below other buttons */}
+      {/* Nawigacja z wyniku: w Adwencie wraca do kalendarza, poza nim do menu */}
       {view === 'result' && (
-        <button onClick={exitToMenu} className="fixed top-28 left-4 md:top-32 md:left-8 z-50 flex items-center gap-2 bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/10 px-4 py-2.5 rounded-xl transition-all group shadow-lg">
+        <button onClick={() => fromXmasRef.current ? goToCalendar() : exitToMenu()} className="fixed top-28 left-4 md:top-32 md:left-8 z-50 flex items-center gap-2 bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/10 px-4 py-2.5 rounded-xl transition-all group shadow-lg">
           <ArrowLeft size={16} className="text-white/60 group-hover:text-white" />
-          <span className="text-white/60 group-hover:text-white text-xs font-bold uppercase tracking-wider">Menu</span>
+          <span className="text-white/60 group-hover:text-white text-xs font-bold uppercase tracking-wider">{fromXmasRef.current ? 'Kalendarz' : 'Menu'}</span>
         </button>
       )}
 
       <div className="fixed top-4 right-4 md:top-8 md:right-8 z-40 flex flex-col items-end gap-2 max-w-[200px]">
-        <div className={`px-3 py-1.5 rounded-full border border-white/10 bg-white/5 text-[8px] md:text-[10px] font-black tracking-widest ${currentTheme.text}`}>ALPHA v1.5</div>
-        {showStatsPanel && (<div className="bg-black/40 backdrop-blur-md border border-white/10 rounded-2xl p-2 md:p-3 flex gap-3 md:gap-4 shadow-2xl"><div className="text-center"><div className="text-[8px] md:text-[9px] uppercase font-black text-white/30 tracking-tighter">Gry</div><div className="text-xs md:text-sm font-black text-white leading-none">{stats.total}</div></div><div className="w-[1px] bg-white/10 self-stretch" /><div className="text-center"><div className="text-[8px] md:text-[9px] uppercase font-black text-white/30 tracking-tighter">Wygrane</div><div className="text-xs md:text-sm font-black text-green-500 leading-none">{stats.wins}</div></div></div>)}
-        {newsItems.length > 0 && view === 'menu' && (
+        {!cleanMode && <div className={`px-3 py-1.5 rounded-full border border-white/10 bg-white/5 text-[8px] md:text-[10px] font-black tracking-widest ${currentTheme.text}`}>ALPHA v1.5</div>}
+        {showStatsPanel && !cleanMode && (<div className="bg-black/40 backdrop-blur-md border border-white/10 rounded-2xl p-2 md:p-3 flex gap-3 md:gap-4 shadow-2xl"><div className="text-center"><div className="text-[8px] md:text-[9px] uppercase font-black text-white/30 tracking-tighter">Gry</div><div className="text-xs md:text-sm font-black text-white leading-none">{stats.total}</div></div><div className="w-[1px] bg-white/10 self-stretch" /><div className="text-center"><div className="text-[8px] md:text-[9px] uppercase font-black text-white/30 tracking-tighter">Wygrane</div><div className="text-xs md:text-sm font-black text-green-500 leading-none">{stats.wins}</div></div></div>)}
+        {newsItems.length > 0 && view === 'menu' && !cleanMode && (
           <div className="bg-black/40 backdrop-blur-md border border-white/10 rounded-2xl shadow-2xl overflow-hidden w-full">
             <button onClick={() => setNewsExpanded(!newsExpanded)} className="w-full flex items-center gap-2 px-3 py-2.5 hover:bg-white/5 transition-all">
               <span className="text-sm">📢</span><span className="text-white/50 text-[9px] font-bold uppercase tracking-widest flex-1 text-left">Aktualności</span>
@@ -1434,16 +1546,16 @@ const GameAppInner: React.FC = () => {
             )}</AnimatePresence>
           </div>
         )}
-        {/* Lekki ranking tygodnia — TOP 3 podgląd (dane pobrane raz przy starcie) */}
-        {topPlayers.length > 0 && view === 'menu' && (
+        {/* Lekki ranking miesiąca — TOP 3 podgląd (dane pobrane raz przy starcie) */}
+        {topPlayers.length > 0 && view === 'menu' && !cleanMode && (
           <div className="bg-black/40 backdrop-blur-md border border-white/10 rounded-2xl shadow-2xl overflow-hidden w-full">
-            <div className="px-3 py-2.5 flex items-center gap-2"><span className="text-sm">🏆</span><span className="text-white/50 text-[9px] font-bold uppercase tracking-widest flex-1">Top tygodnia</span></div>
+            <div className="px-3 py-2.5 flex items-center gap-2"><span className="text-sm">🏆</span><span className="text-white/50 text-[9px] font-bold uppercase tracking-widest flex-1">Top miesiąca</span></div>
             <div className="px-2 pb-2 space-y-1">{topPlayers.slice(0, 3).map((p, i) => (<div key={p.user_id || i} className="flex items-center gap-2 bg-white/5 rounded-lg px-2.5 py-1.5"><span className="text-xs shrink-0">{i === 0 ? '🥇' : i === 1 ? '🥈' : '🥉'}</span><span className="text-white/60 text-[10px] font-bold flex-1 truncate">{p.nickname}</span><span className="text-white/30 text-[9px] font-mono">{p.points.toLocaleString()}</span></div>))}</div>
-            <button onClick={() => openLeaderboard('week')} className={`w-full py-2 text-[9px] font-bold uppercase tracking-widest ${currentTheme.text} hover:bg-white/5 transition-all border-t border-white/5`}>Zobacz TOP 10 →</button>
+            <button onClick={() => openLeaderboard()} className={`w-full py-2 text-[9px] font-bold uppercase tracking-widest ${currentTheme.text} hover:bg-white/5 transition-all border-t border-white/5`}>Zobacz TOP 15 →</button>
           </div>
         )}
         {/* Moje projekty 4fun */}
-        {view === 'menu' && (
+        {view === 'menu' && !cleanMode && (
           <div className="w-full space-y-2">
             <p className="text-white/40 text-[9px] font-bold uppercase tracking-widest px-1 flex items-center gap-1.5"><span>🚀</span> Moje projekty 4fun</p>
             <a href="https://serioxd.netlify.app" target="_blank" rel="noopener noreferrer" className="block group">
@@ -1465,12 +1577,14 @@ const GameAppInner: React.FC = () => {
       </div>
 
       {/* Bottom buttons */}
+      {!cleanMode && (
       <div className="fixed bottom-4 left-4 md:bottom-8 md:left-8 z-40 flex flex-col gap-2">
         <a href="https://buymeacoffee.com/jogis" target="_blank" rel="noopener noreferrer" className="bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 backdrop-blur-md border border-white/20 rounded-2xl px-4 py-3 transition-all flex items-center gap-2 text-white shadow-lg hover:scale-105" title="Może piwko?">
           <span className="text-lg">🍺</span><span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Może piwko?</span>
         </a>
         <button onClick={() => setActiveModal('feedback')} className="bg-white/5 hover:bg-white/10 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 transition-all flex items-center gap-2 text-white/50 hover:text-white shadow-lg"><span className="text-lg">📝</span><span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Zgłoszenia</span></button>
       </div>
+      )}
 
       <main className="relative z-10 w-full flex flex-col items-center py-10 min-h-screen">
         <div className="flex-1 w-full flex flex-col items-center justify-center">
@@ -1497,6 +1611,13 @@ const GameAppInner: React.FC = () => {
                           <span title={user ? "Synchronizacja" : "Zaloguj się"}>{user ? <Cloud size={14} className="text-green-400 shrink-0" /> : <CloudOff size={14} className="text-white/20 shrink-0" />}</span>
                         </div>
                         {dailyStreak > 0 && (<div className="flex items-center justify-center gap-2 bg-gradient-to-r from-orange-500/20 to-yellow-500/20 py-2 px-4 rounded-2xl border border-orange-500/30 shrink-0"><Flame className="text-orange-500" size={14} /><span className="text-white/80 text-xs font-bold">{dailyStreak} dni serii</span></div>)}
+                        {/* Subtelna informacja o miejscu w rankingu miesiąca */}
+                        {menuRank !== null && (
+                          <button onClick={() => openLeaderboard()} className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 py-2 px-4 rounded-2xl border border-white/10 shrink-0 transition-all group">
+                            <span className="text-sm">{menuRank === 1 ? '🥇' : menuRank === 2 ? '🥈' : menuRank === 3 ? '🥉' : '🏆'}</span>
+                            <span className="text-white/60 group-hover:text-white text-xs font-bold">Twoje miejsce: <span className={currentTheme.text}>#{menuRank}</span></span>
+                          </button>
+                        )}
                       </div>
                       {nickError && <p className="text-red-400 text-[10px] font-bold -mt-2 relative z-10">{nickError}</p>}
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 w-full max-w-2xl relative z-10">
@@ -1514,6 +1635,19 @@ const GameAppInner: React.FC = () => {
                           );
                         })}
                       </div>
+                      {/* Powrót do świątecznej nakładki */}
+                      {xmasConfig && !showXmas && (
+                        <button onClick={() => setShowXmas(true)} className="w-full max-w-2xl relative z-10 group">
+                          <div className="bg-gradient-to-r from-red-600/30 to-emerald-700/25 border border-red-400/40 hover:border-amber-300/60 rounded-2xl p-4 flex items-center gap-4 transition-all hover:scale-[1.01] active:scale-[0.99]">
+                            <div className="bg-gradient-to-br from-red-600 to-rose-800 p-3 rounded-xl shrink-0 shadow-lg group-hover:scale-110 transition-transform"><span className="text-2xl">🎄</span></div>
+                            <div className="flex-1 min-w-0 text-left">
+                              <p className="text-white font-bold text-sm flex items-center gap-2">{xmasConfig.title || 'ŚWIĄTECZNA EDYCJA'} <span className="text-[8px] bg-amber-300 text-red-900 px-2 py-0.5 rounded-full font-black uppercase tracking-wider animate-pulse">NOWE</span></p>
+                              <p className="text-white/40 text-xs">Kalendarz adwentowy i świąteczne quizy!</p>
+                            </div>
+                            <ChevronRight size={18} className="text-white/20 group-hover:text-amber-300 transition-colors shrink-0" />
+                          </div>
+                        </button>
+                      )}
                       {/* Community */}
                       <button onClick={() => setShowCommunity(true)} className="w-full max-w-2xl relative z-10 group">
                         <div className="bg-gradient-to-r from-indigo-500/20 to-cyan-500/20 border border-indigo-500/30 hover:border-indigo-500/50 rounded-2xl p-4 flex items-center gap-4 transition-all hover:scale-[1.01] active:scale-[0.99]"><div className="bg-gradient-to-br from-indigo-600 to-cyan-600 p-3 rounded-xl shrink-0 shadow-lg group-hover:scale-110 transition-transform"><span className="text-2xl">🌍</span></div><div className="flex-1 min-w-0 text-left"><p className="text-white font-bold text-sm flex items-center gap-2">SPOŁECZNOŚĆ <span className="text-[8px] bg-green-500/20 text-green-400 px-2 py-0.5 rounded-full font-black uppercase tracking-wider">NEW</span></p><p className="text-white/40 text-xs">Twórz własne eventy i graj w eventy innych!</p></div><ChevronRight size={18} className="text-white/20 group-hover:text-cyan-400 transition-colors shrink-0" /></div>
@@ -1533,12 +1667,8 @@ const GameAppInner: React.FC = () => {
                       </div>
                       <div className="flex flex-col sm:flex-row gap-3 w-full max-w-2xl relative z-10">
                         <button onClick={() => setActiveModal('howtoplay')} className={`flex-1 ${currentTheme.primary} ${currentTheme.hover} text-white py-3.5 rounded-2xl font-bold text-sm transition-all flex items-center justify-center gap-2 shadow-lg`}><HelpCircle size={18} /> JAK GRAĆ?</button>
-                        <button onClick={() => openLeaderboard('week')} className="flex-1 bg-white/10 border border-white/10 text-white py-3.5 rounded-2xl font-bold text-sm hover:bg-white/20 transition-all flex items-center justify-center gap-2">🏆 TOP 10</button>
+                        <button onClick={() => openLeaderboard()} className="flex-1 bg-white/10 border border-white/10 text-white py-3.5 rounded-2xl font-bold text-sm hover:bg-white/20 transition-all flex items-center justify-center gap-2">🏆 TOP 15</button>
                       </div>
-                      {/* Multiplayer */}
-                      <button onClick={() => setShowMultiplayer(true)} className="w-full max-w-2xl relative z-10 group">
-                        <div className="bg-gradient-to-r from-purple-500/20 to-pink-500/20 border border-purple-500/30 hover:border-purple-500/50 rounded-2xl p-4 flex items-center gap-4 transition-all hover:scale-[1.01] active:scale-[0.99]"><div className="bg-gradient-to-br from-purple-600 to-pink-600 p-3 rounded-xl shrink-0 shadow-lg group-hover:scale-110 transition-transform"><span className="text-2xl">⚔️</span></div><div className="flex-1 min-w-0 text-left"><p className="text-white font-bold text-sm flex items-center gap-2 flex-wrap">MULTIPLAYER<span className="text-[8px] bg-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded-full font-black uppercase tracking-wider">BETA</span></p><p className="text-white/40 text-xs">Graj grupowo lub 1v1 ze znajomymi!</p></div><ChevronRight size={18} className="text-white/20 group-hover:text-purple-400 transition-colors shrink-0" /></div>
-                      </button>
                     </motion.div>
                   )}
 
@@ -1553,9 +1683,14 @@ const GameAppInner: React.FC = () => {
                         const allDates = Array.from(new Set(modeSongs.map(s => s.date || localToday))).sort();
                         const months = new Map<string, string[]>();
                         allDates.forEach(date => { const mk = date.substring(0, 7); if (!months.has(mk)) months.set(mk, []); months.get(mk)!.push(date); });
-                        const monthKeys = Array.from(months.keys()).sort();
                         const currentMonthKey = localToday.substring(0, 7);
-                        const activeMonth = calendarMonth && months.has(calendarMonth) ? calendarMonth : (months.has(currentMonthKey) ? currentMonthKey : monthKeys[monthKeys.length - 1] || '');
+                        // Grudzień zawsze dostępny strzałką (nawet bez piosenek) —
+                        // pokazuje komunikat o kalendarzu adwentowym.
+                        const decKey = `${localToday.substring(0, 4)}-12`;
+                        const monthKeys = Array.from(new Set([...months.keys(), decKey])).sort();
+                        const activeMonth = calendarMonth && monthKeys.includes(calendarMonth)
+                          ? calendarMonth
+                          : (monthKeys.includes(currentMonthKey) ? currentMonthKey : monthKeys[monthKeys.length - 1] || '');
                         const activeDates = months.get(activeMonth) || [];
                         const globalStartIndex = allDates.indexOf(activeDates[0] || '');
                         const monthNames: Record<string, string> = { '01': 'Styczeń', '02': 'Luty', '03': 'Marzec', '04': 'Kwiecień', '05': 'Maj', '06': 'Czerwiec', '07': 'Lipiec', '08': 'Sierpień', '09': 'Wrzesień', '10': 'Październik', '11': 'Listopad', '12': 'Grudzień' };
@@ -1565,7 +1700,18 @@ const GameAppInner: React.FC = () => {
                         return (
                           <>
                             {monthKeys.length > 0 && (<div className="flex items-center gap-3 w-full justify-center"><button disabled={!prevMonth} onClick={() => prevMonth && setCalendarMonth(prevMonth)} className={`p-2 rounded-xl border border-white/10 transition-all ${!prevMonth ? 'opacity-0' : 'hover:bg-white/10 text-white/40 hover:text-white'}`}><ChevronLeft size={18} /></button><div className="bg-white/5 border border-white/10 rounded-2xl px-6 py-2.5 min-w-[180px] text-center"><span className="text-white font-bold text-sm">{getMonthLabel(activeMonth)}</span></div><button disabled={!nextMonth} onClick={() => nextMonth && setCalendarMonth(nextMonth)} className={`p-2 rounded-xl border border-white/10 transition-all ${!nextMonth ? 'opacity-0' : 'hover:bg-white/10 text-white/40 hover:text-white'}`}><ChevronRight size={18} /></button></div>)}
-                            {activeDates.length === 0 ? (<div className="bg-white/5 p-8 rounded-3xl border border-white/10 text-center w-full"><p className="text-white/40 mb-2 font-bold uppercase tracking-widest">Brak wyzwań</p></div>) : (
+                            {activeMonth.endsWith('-12') ? (
+                              <div className="bg-gradient-to-br from-red-600/20 to-emerald-700/15 p-8 rounded-3xl border border-red-400/30 text-center w-full">
+                                <span className="text-5xl mb-3 block">🎄</span>
+                                <p className="text-white font-black text-xl uppercase tracking-wide mb-2">Grudzień niedostępny</p>
+                                <p className="text-white/50 text-sm">W grudniu gramy w <span className="text-red-300 font-bold">Kalendarzu adwentowym</span>!</p>
+                                {xmasConfig && (
+                                  <button onClick={() => { setView('menu'); setShowXmas(true); }} className="mt-4 bg-red-600 hover:bg-red-500 text-white px-6 py-3 rounded-2xl font-black text-sm transition-all inline-flex items-center gap-2 shadow-lg">
+                                    🎁 PRZEJDŹ DO KALENDARZA
+                                  </button>
+                                )}
+                              </div>
+                            ) : activeDates.length === 0 ? (<div className="bg-white/5 p-8 rounded-3xl border border-white/10 text-center w-full"><p className="text-white/40 mb-2 font-bold uppercase tracking-widest">Brak wyzwań</p></div>) : (
                               <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2.5 w-full">
                                 {activeDates.map((date, index) => {
                                   const globalIndex = globalStartIndex + index; const dayKey = `${date}-${gameMode}-${currentCategory}`; const session = completedDays[dayKey]; const isToday = date === localToday; const isFuture = date > localToday; const dayNum = date.split('-')[2];
@@ -1780,8 +1926,10 @@ const GameAppInner: React.FC = () => {
                         );
                       })()}
                       <div className="space-y-3">
-                        <button onClick={goToCalendar} className="w-full bg-white text-slate-950 py-4 rounded-2xl font-black text-base hover:scale-[1.02] active:scale-95 transition-all shadow-xl uppercase">Wybierz wyzwanie</button>
-                        <button onClick={exitToMenu} className="w-full bg-white/10 border border-white/10 text-white py-3 rounded-2xl font-bold text-xs hover:bg-white/20 transition-all uppercase tracking-widest">Strona główna</button>
+                        <button onClick={goToCalendar} className="w-full bg-white text-slate-950 py-4 rounded-2xl font-black text-base hover:scale-[1.02] active:scale-95 transition-all shadow-xl uppercase">{fromXmasRef.current ? 'Wróć do kalendarza' : 'Wybierz wyzwanie'}</button>
+                        {!fromXmasRef.current && (
+                          <button onClick={exitToMenu} className="w-full bg-white/10 border border-white/10 text-white py-3 rounded-2xl font-bold text-xs hover:bg-white/20 transition-all uppercase tracking-widest">Strona główna</button>
+                        )}
                       </div>
                     </motion.div>
                     </div>
