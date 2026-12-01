@@ -322,6 +322,21 @@ const GameAppInner: React.FC = () => {
     }
   };
 
+
+  // ADWENT: następne okienko tylko do DZISIEJSZEGO dnia (strzałki nie
+  // przechodzą do przyszłych dni — pętla nie ma dat, więc sprawdzamy dzień)
+  const xmasDayAllowed = (songId: any): boolean => {
+    if (xmasConfig?.allow_preview) return true;
+    // wariant A: id okienka, wariant B: id piosenki z event_songs
+    const sid = String(songId);
+    const door = xmasDoors.find(d => String(d.id) === sid || String(d.song_id) === sid);
+    if (!door) return false;
+    const n = new Date();
+    const off = n.getTimezoneOffset();
+    const todayDay = new Date(n.getTime() - off * 60000).getDate();
+    return door.day <= todayDay;
+  };
+
   const openProfile = () => { setShowProfile(true); };
 
   // Punkty w bieżącym tygodniu/miesiącu — liczone lokalnie, bez zapytań do bazy
@@ -1750,7 +1765,7 @@ const GameAppInner: React.FC = () => {
                     const pEvIdx = activeEventSlug && currentSong ? pEvSongs.findIndex((s: any) => `event-${activeEventSlug}-${s.id}` === currentSong.id) : -1;
                     const pEvPrev = pEvIdx > 0 ? pEvSongs[pEvIdx - 1] : null;
                     const pEvNext = pEvIdx >= 0 && pEvIdx < pEvSongs.length - 1 ? pEvSongs[pEvIdx + 1] : null;
-                    const pEvNextAvail = pEvNext && (!pEvNext.date || pEvNext.date <= localTodayP);
+                    const pEvNextAvail = pEvNext && (!pEvNext.date || pEvNext.date <= localTodayP) && (activeEventSlug === 'xmas' ? xmasDayAllowed(pEvNext.id) : true);
                     const pHasPrev = activeEventSlug ? !!pEvPrev : !!prevDateP;
                     const pHasNext = activeEventSlug ? !!pEvNextAvail : !!isNextAvailP;
                     // Strict navigation helpers - strictly prevent fallback mixing between daily and events
@@ -1857,7 +1872,7 @@ const GameAppInner: React.FC = () => {
                     const rEvIdx = activeEventSlug && currentSong ? rEvSongs.findIndex((s: any) => `event-${activeEventSlug}-${s.id}` === currentSong.id) : -1;
                     const rEvPrev = rEvIdx > 0 ? rEvSongs[rEvIdx - 1] : null;
                     const rEvNext = rEvIdx >= 0 && rEvIdx < rEvSongs.length - 1 ? rEvSongs[rEvIdx + 1] : null;
-                    const rEvNextAvail = rEvNext && (!rEvNext.date || rEvNext.date <= localTodayR);
+                    const rEvNextAvail = rEvNext && (!rEvNext.date || rEvNext.date <= localTodayR) && (activeEventSlug === 'xmas' ? xmasDayAllowed(rEvNext.id) : true);
                     const rHasPrev = activeEventSlug ? !!rEvPrev : !!prevDateR;
                     const rHasNext = activeEventSlug ? !!rEvNextAvail : !!isNextAvailR;
                     const challengeNumR = activeEventSlug ? (rEvIdx >= 0 ? rEvIdx + 1 : activeEventNum) : (currentIndexR !== -1 ? currentIndexR + 1 : '?');
