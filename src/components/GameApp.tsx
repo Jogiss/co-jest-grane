@@ -23,6 +23,8 @@ import ChristmasOverlay, { type ChristmasConfig, type ChristmasQuiz, type Christ
 type GameView = 'menu' | 'mode_select' | 'category_select' | 'calendar' | 'playing' | 'result';
 type Theme = 'indigo' | 'emerald' | 'rose' | 'amber' | 'cyan' | 'purple' | 'red' | 'lime' | 'sky' | 'pink' | 'orange' | 'teal';
 
+// Oryginalne czasy wróciły: odliczanie startuje dopiero gdy dźwięk faktycznie
+// gra (fix „ŁADOWANIE…"), więc 0,5 s jest w pełni słyszalne.
 const ATTEMPT_TIMES = [0.5, 1, 3, 5, 8, 20];
 const MAX_GUESS_LENGTH = 100;
 const DAILY_REWARD_BASE = 25;
@@ -858,41 +860,65 @@ const GameAppInner: React.FC = () => {
     const hasYouTube = currentSong.youtubeUrl && extractVideoId(currentSong.youtubeUrl);
     if (!hasDirectAudio && !hasYouTube) { setErrorMessage("Brak źródła audio"); return; }
     setIsPlaying(true); setErrorMessage(null); setPlayProgress(0);
-    const duration = ATTEMPT_TIMES[attempt]; const startTime = Date.now();
-    const interval = setInterval(() => { const elapsed = (Date.now() - startTime) / 1000; setPlayProgress(Math.min((elapsed / duration) * 100, 100)); if (elapsed >= duration) { clearInterval(interval); setActiveInterval(null); } }, 50);
-    setActiveInterval(interval);
+    const duration = ATTEMPT_TIMES[attempt];
+
+    // Odliczanie startuje dopiero gdy dźwięk FAKTYCZNIE zaczyna grać —
+    // inaczej buforowanie YouTube'a / pobieranie pliku zjadałyby fragment
+    // i gracz słyszałby ciszę (np. przy 0,5 s).
+    const startCountdown = (onEnd?: () => void) => {
+      const startTime = Date.now();
+      const interval = setInterval(() => {
+        const elapsed = (Date.now() - startTime) / 1000;
+        setPlayProgress(Math.min((elapsed / duration) * 100, 100));
+        if (elapsed >= duration) { clearInterval(interval); setActiveInterval(null); }
+      }, 50);
+      setActiveInterval(interval);
+      if (playTimeoutRef.current) clearTimeout(playTimeoutRef.current);
+      playTimeoutRef.current = setTimeout(() => {
+        onEnd?.();
+        setIsPlaying(false); setPlayProgress(0); setActiveInterval(null);
+        playTimeoutRef.current = null;
+      }, duration * 1000);
+    };
+
     if (hasDirectAudio) {
       try {
         if (gameMode === 'reverse') { const buffer = await audioEngine.loadFromUrl(currentSong.audioUrl); await audioEngine.playFromBuffer(buffer, { reverse: true, startTime: currentSong.previewStart, duration }); }
         else await audioEngine.playSimple(currentSong.audioUrl, duration, currentSong.previewStart);
-      } catch (e: any) { setErrorMessage(e.message || "Błąd ładowania dźwięku."); clearInterval(interval); setIsPlaying(false); }
-      if (playTimeoutRef.current) clearTimeout(playTimeoutRef.current);
-      playTimeoutRef.current = setTimeout(() => { setIsPlaying(false); setPlayProgress(0); setActiveInterval(null); playTimeoutRef.current = null; }, duration * 1000);
+        startCountdown();
+      } catch (e: any) { setErrorMessage(e.message || "Błąd ładowania dźwięku."); setIsPlaying(false); setPlayProgress(0); }
     } else if (hasYouTube && ytReady) {
       const videoId = extractVideoId(currentSong.youtubeUrl!)!;
       const startSec = currentSong.previewStart || 0;
       destroyYtPlayer();
+      let started = false;
       try {
         ytPlayerRef.current = new window.YT!.Player('yt-game-player', {
           height: '1', width: '1', videoId,
           playerVars: { autoplay: 1, controls: 0, start: startSec, playsinline: 1, modestbranding: 1, rel: 0 },
           events: {
-            onReady: (e: any) => {
-              e.target.setVolume(volume * 100);
-              e.target.playVideo();
-              if (playTimeoutRef.current) clearTimeout(playTimeoutRef.current);
-              playTimeoutRef.current = setTimeout(() => {
-                try { e.target.pauseVideo(); } catch {}
-                setIsPlaying(false); setPlayProgress(0); setActiveInterval(null);
-                playTimeoutRef.current = null;
-              }, duration * 1000);
+            onReady: (e: any) => { e.target.setVolume(volume * 100); e.target.playVideo(); },
+            onStateChange: (e: any) => {
+              // 1 = PLAYING — dopiero teraz odliczamy pełny fragment
+              if (e.data !== 1 || started) return;
+              if (ytPlayerRef.current == null) return; // gracz zatrzymany/wyczyszczony
+              started = true;
+              startCountdown(() => { try { e.target.pauseVideo(); } catch {} });
             },
-            onError: () => { setErrorMessage("Nie udało się odtworzyć z YouTube"); clearInterval(interval); setIsPlaying(false); },
+            onError: () => { setErrorMessage("Nie udało się odtworzyć z YouTube"); setIsPlaying(false); setPlayProgress(0); },
           },
         });
-      } catch { setErrorMessage("Błąd YouTube playera"); clearInterval(interval); setIsPlaying(false); }
+        // Zabezpieczenie: gdyby odtwarzacz nie ruszył w 6 s (blokada autoplay),
+        // nie zostawiamy gracza w zawieszeniu — pokazujemy błąd.
+        if (playTimeoutRef.current) clearTimeout(playTimeoutRef.current);
+        playTimeoutRef.current = setTimeout(() => {
+          if (started) return;
+          setErrorMessage("YouTube nie uruchomił odtwarzania. Kliknij play jeszcze raz.");
+          setIsPlaying(false); setPlayProgress(0); playTimeoutRef.current = null;
+        }, 6000);
+      } catch { setErrorMessage("Błąd YouTube playera"); setIsPlaying(false); setPlayProgress(0); }
     } else {
-      setErrorMessage("Odtwarzacz YouTube nie jest gotowy. Odśwież stronę."); clearInterval(interval); setIsPlaying(false);
+      setErrorMessage("Odtwarzacz YouTube nie jest gotowy. Odśwież stronę."); setIsPlaying(false); setPlayProgress(0);
     }
   };
 
@@ -1587,16 +1613,17 @@ const GameAppInner: React.FC = () => {
         {showDailyCalendar && (() => {
           const today = getTodayDate();
           const data = dailyData[dailyCat];
-          type Tile = { date: string; ch?: DailyChallenge; locked: boolean };
+          type Tile = { date: string; rows: DailyChallenge[]; locked: boolean };
           const map = new Map<string, Tile>();
           // wszystkie dni ze wszystkich kategorii — kafelki = dni z zawartością
           Object.values(dailyData).forEach(v => {
             v.rows.forEach(r => {
               const prev = map.get(r.date);
-              if (prev && prev.ch) return; // pierwszy wiersz z danej daty (podgląd statusu i tak liczymy z dailyCat)
-              map.set(r.date, { date: r.date, ch: r, locked: r.date > today });
+              if (prev) prev.rows.push(r);
+              // admin może otworzyć przyszłe dni (testowanie dopisanych "na zapas")
+              else map.set(r.date, { date: r.date, rows: [r], locked: r.date > today && !isDailyAdmin });
             });
-            v.future.forEach(d => { if (!map.has(d)) map.set(d, { date: d, locked: true }); });
+            v.future.forEach(d => { if (!map.has(d)) map.set(d, { date: d, rows: [], locked: true }); });
           });
           const tiles = Array.from(map.values()).sort((x, y) => x.date.localeCompare(y.date));
           const months = new Map<string, Tile[]>();
@@ -1610,7 +1637,6 @@ const GameAppInner: React.FC = () => {
           const monthLabel = activeMonth
             ? new Date(activeMonth + '-01T12:00:00').toLocaleDateString('pl-PL', { month: 'long', year: 'numeric' })
             : '';
-          const cur = findDailyCategory(dailyCat);
           return (
             <motion.div key="daily-calendar" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className={`fixed inset-0 z-[105] overflow-y-auto bg-slate-950 bg-[radial-gradient(circle_at_top,_var(--tw-gradient-stops))] ${currentTheme.gradient} via-slate-950 to-black`}>
               <div className="min-h-screen flex flex-col items-center px-4 py-8">
@@ -1621,8 +1647,8 @@ const GameAppInner: React.FC = () => {
                   </button>
                   <div className="text-center">
                     <h2 className="text-3xl md:text-4xl font-black text-white uppercase tracking-widest">Kalendarz</h2>
-                    <p className={`${currentTheme.text} font-bold mt-2 uppercase tracking-tighter text-sm`}>Wyniki na kafelkach: {cur?.sub.label}</p>
-                    <p className="text-white/30 text-[10px] mt-1">Kliknij dzień — otworzy się gra z wybraną kategorią</p>
+                    <p className={`${currentTheme.text} font-bold mt-2 uppercase tracking-tighter text-sm`}>Kliknij dzień, aby zagrać</p>
+                    <p className="text-white/30 text-[10px] mt-1">X/Y = ile kategorii odgadniętych danego dnia</p>
                   </div>
 
                   {!data ? (
@@ -1638,24 +1664,30 @@ const GameAppInner: React.FC = () => {
                       </div>
                       <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2.5 w-full">
                         {monthTiles.map(t => {
-                          const catHas = dailyData[dailyCat]?.rows.some(r => r.date === t.date) ?? false;
-                          const res = catHas ? dailyResult(t.date, dailyCat) : { status: 'new' as const, attempt: 0 };
                           const isToday = t.date === today;
                           const d = new Date(t.date + 'T12:00:00');
-                          const resText = t.locked ? '' : res.status === 'won' ? `${res.attempt}/6` : res.status === 'lost' ? 'X/6' : res.status === 'playing' ? '⏳' : '—';
+                          // Ile z kategorii tego dnia odgadniętych (np. 1/6)
+                          const available = t.rows.length;
+                          const won = t.rows.filter(r => dailyResult(t.date, r.category).status === 'won').length;
+                          const lost = t.rows.filter(r => dailyResult(t.date, r.category).status === 'lost').length;
+                          const playing = t.rows.filter(r => dailyResult(t.date, r.category).status === 'playing').length > 0;
+                          const allDone = available > 0 && won === available;
+                          const resText = t.locked || available === 0 ? '' : `${won}/${available}`;
+                          const badgeCls = allDone ? 'text-green-300' : won > 0 ? 'text-amber-300' : playing ? 'text-yellow-300' : lost > 0 ? 'text-red-300' : 'text-white/40';
                           const tone = t.locked ? 'bg-white/5 border-white/5 opacity-40 cursor-not-allowed'
-                            : res.status === 'won' ? 'bg-green-500/15 border-green-500/40 hover:bg-green-500/25'
-                            : res.status === 'lost' ? 'bg-red-500/15 border-red-500/40 hover:bg-red-500/25'
-                            : res.status === 'playing' ? 'bg-yellow-500/15 border-yellow-500/40 hover:bg-yellow-500/25'
+                            : allDone ? 'bg-green-500/15 border-green-500/40 hover:bg-green-500/25'
+                            : won > 0 ? 'bg-amber-500/15 border-amber-500/40 hover:bg-amber-500/25'
+                            : playing ? 'bg-yellow-500/15 border-yellow-500/40 hover:bg-yellow-500/25'
+                            : lost > 0 ? 'bg-red-500/15 border-red-500/40 hover:bg-red-500/25'
                             : isToday ? `${currentTheme.primary} border-white/50 shadow-[0_0_15px_rgba(255,255,255,0.15)]`
                             : 'bg-white/5 border-white/10 hover:bg-white/10';
                           return (
                             <button key={t.date} disabled={t.locked} onClick={() => void goDaily(dailyCat, t.date)} className={`relative p-3 md:p-4 rounded-2xl border transition-all flex flex-col items-center ${tone}`}>
                               {t.locked && <Lock size={12} className="text-white/30 absolute top-1.5 right-1.5" />}
-                              {isToday && res.status === 'new' && !t.locked && <div className="absolute -top-1.5 left-1/2 -translate-x-1/2 bg-green-500 text-white text-[6px] font-black px-1.5 py-0.5 rounded-full uppercase z-20 animate-pulse">Dziś</div>}
+                              {isToday && won === 0 && lost === 0 && !t.locked && available > 0 && <div className="absolute -top-1.5 left-1/2 -translate-x-1/2 bg-green-500 text-white text-[6px] font-black px-1.5 py-0.5 rounded-full uppercase z-20 animate-pulse">Dziś</div>}
                               <span className="text-[8px] uppercase font-bold text-white/40">{d.toLocaleDateString('pl-PL', { month: 'short' })}</span>
-                              <span className={`text-xl md:text-2xl font-black leading-none mt-0.5 ${res.status === 'won' ? 'text-green-300' : res.status === 'lost' ? 'text-red-300' : 'text-white/80'}`}>{d.getDate()}</span>
-                              <span className={`text-[10px] font-black mt-1 h-3 leading-none ${res.status === 'won' ? 'text-green-300' : res.status === 'lost' ? 'text-red-300' : 'text-white/40'}`}>{resText}</span>
+                              <span className={`text-xl md:text-2xl font-black leading-none mt-0.5 ${allDone ? 'text-green-300' : won > 0 ? 'text-amber-300' : lost > 0 ? 'text-red-300' : 'text-white/80'}`}>{d.getDate()}</span>
+                              <span className={`text-[10px] font-black mt-1 h-3 leading-none ${badgeCls}`}>{resText}</span>
                             </button>
                           );
                         })}
@@ -2283,7 +2315,7 @@ const GameAppInner: React.FC = () => {
                       )}
                       {currentSong?.gatunek && <span className="inline-block bg-white/10 border border-white/10 text-white/60 text-[10px] font-bold px-3 py-1 rounded-full mb-3 uppercase tracking-wider">{currentSong.gatunek}</span>}
                       <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} onClick={playMusic} className={`w-40 h-40 rounded-full flex items-center justify-center transition-all shadow-2xl ${isPlaying ? (activeEventSlug ? 'bg-gradient-to-br from-yellow-500 to-orange-600 ring-8 ring-yellow-500/20 text-white' : `${currentTheme.primary} ring-8 ring-white/10 text-white`) : (activeEventSlug ? 'bg-gradient-to-br from-yellow-400 to-orange-500 text-slate-900 shadow-[0_0_30px_rgba(250,204,21,0.3)]' : 'bg-white text-slate-900')}`}>{isPlaying ? <Volume2 size={60} className="animate-pulse" /> : <Play size={60} fill="currentColor" className="ml-2" />}</motion.button>
-                      <div className="w-64 space-y-2 mt-4"><div className={`text-center text-[10px] font-black tracking-widest ${currentTheme.text}`}>{isPlaying ? 'ODTWARZANIE...' : `${ATTEMPT_TIMES[attempt]} SEKUND`}</div><div className="h-2 w-full bg-white/10 rounded-full overflow-hidden"><motion.div className="h-full bg-white shadow-[0_0_10px_#fff]" style={{ width: `${playProgress}%` }} /></div></div>
+                      <div className="w-64 space-y-2 mt-4"><div className={`text-center text-[10px] font-black tracking-widest ${currentTheme.text}`}>{isPlaying ? (playProgress === 0 ? 'ŁADOWANIE…' : 'ODTWARZANIE...') : `${String(ATTEMPT_TIMES[attempt]).replace('.', ',')} SEKUND`}</div><div className="h-2 w-full bg-white/10 rounded-full overflow-hidden"><motion.div className="h-full bg-white shadow-[0_0_10px_#fff]" style={{ width: `${playProgress}%` }} /></div></div>
                       {partialPointsEarned > 0 && gameStatus === 'playing' && <div className="bg-yellow-500/20 border border-yellow-500/50 rounded-xl px-4 py-2 text-yellow-400 text-sm font-bold mt-4">+{partialPointsEarned} PKT</div>}
                       <AnimatePresence>{closeHint.show && gameStatus === 'playing' && (<motion.div initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }} className="bg-gradient-to-r from-orange-500/30 to-yellow-500/30 border border-orange-400/50 rounded-2xl px-6 py-3 text-center"><p className="text-orange-300 font-black text-lg">🔥 BLISKO!</p></motion.div>)}</AnimatePresence>
                       <div className="w-full space-y-3 mt-4">
