@@ -86,6 +86,15 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="pl">
       <head>
+        {/* Samoleczenie po wdrożeniu nowej wersji: jeśli plik z /_next/static/ nie
+            załaduje się (stary HTML w pamięci przeglądarki wskazuje na usunięte
+            pliki), strona odświeża się RAZ i pobiera aktualny HTML. Flaga w
+            sessionStorage chroni przed pętlą odświeżeń. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{window.addEventListener('error',function(e){var t=e&&e.target;if(!t||(t.tagName!=='SCRIPT'&&t.tagName!=='LINK'))return;var u=t.src||t.href||'';if(u.indexOf('/_next/static/')===-1)return;if(sessionStorage.getItem('cjg-reload'))return;sessionStorage.setItem('cjg-reload','1');location.reload();},true);window.addEventListener('load',function(){setTimeout(function(){try{sessionStorage.removeItem('cjg-reload');}catch(e){}},8000);});}catch(e){}})();`,
+          }}
+        />
         {/* Google Fonts */}
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link

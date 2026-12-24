@@ -266,10 +266,10 @@ const ChristmasOverlay: React.FC<Props> = ({
         </div>
 
         {/* PRZEŁĄCZNIK ZAKŁADEK */}
-        <div className="flex flex-wrap justify-center gap-2 bg-black/35 border border-white/10 rounded-2xl p-1.5 backdrop-blur-md mb-7 shadow-xl">
+        <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2 bg-black/35 border border-white/10 rounded-2xl p-1.5 backdrop-blur-md mb-7 shadow-xl">
           <button
             onClick={() => setTab('calendar')}
-            className={`px-5 py-2.5 rounded-xl text-sm font-black uppercase tracking-wide transition-all flex items-center gap-2 ${
+            className={`px-3 sm:px-5 py-2.5 rounded-xl text-[11px] sm:text-sm font-black uppercase tracking-wide transition-all flex items-center gap-1.5 sm:gap-2 ${
               tab === 'calendar'
                 ? 'bg-gradient-to-r from-red-600 to-rose-600 text-white shadow-lg'
                 : 'text-white/50 hover:text-white hover:bg-white/5'
@@ -279,7 +279,7 @@ const ChristmasOverlay: React.FC<Props> = ({
           </button>
           <button
             onClick={() => setTab('quizzes')}
-            className={`px-5 py-2.5 rounded-xl text-sm font-black uppercase tracking-wide transition-all flex items-center gap-2 ${
+            className={`px-3 sm:px-5 py-2.5 rounded-xl text-[11px] sm:text-sm font-black uppercase tracking-wide transition-all flex items-center gap-1.5 sm:gap-2 ${
               tab === 'quizzes'
                 ? 'bg-gradient-to-r from-red-600 to-rose-600 text-white shadow-lg'
                 : 'text-white/50 hover:text-white hover:bg-white/5'
@@ -289,7 +289,7 @@ const ChristmasOverlay: React.FC<Props> = ({
           </button>
           <button
             onClick={() => setTab('contest')}
-            className={`px-5 py-2.5 rounded-xl text-sm font-black uppercase tracking-wide transition-all flex items-center gap-2 ${
+            className={`px-3 sm:px-5 py-2.5 rounded-xl text-[11px] sm:text-sm font-black uppercase tracking-wide transition-all flex items-center gap-1.5 sm:gap-2 ${
               tab === 'contest'
                 ? 'bg-gradient-to-r from-amber-400 to-yellow-500 text-slate-950 shadow-[0_0_25px_rgba(251,191,36,0.45)]'
                 : 'text-amber-300/80 hover:text-amber-200 hover:bg-white/5'

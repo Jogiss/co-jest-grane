@@ -6,7 +6,7 @@ export type SongSuggestion = SpotifySuggestion;
 let combinedTimeout: ReturnType<typeof setTimeout> | null = null;
 
 export async function searchSongs(query: string): Promise<{ spotify: SongSuggestion[]; local: SongSuggestion[] }> {
-  if (!query || query.trim().length < 3) return { spotify: [], local: [] };
+  if (!query || query.trim().length < 2) return { spotify: [], local: [] };
   const localResults = await searchLocal(query);
   let spotifyResults: SongSuggestion[] = [];
   if (!isSpotifyLimited()) {
@@ -24,7 +24,7 @@ export async function searchSongsFlat(query: string): Promise<SongSuggestion[]> 
 
 export function searchSongsDebounced(query: string, callback: (results: SongSuggestion[]) => void): void {
   if (combinedTimeout) clearTimeout(combinedTimeout);
-  if (!query || query.trim().length < 3) { callback([]); return; }
+  if (!query || query.trim().length < 2) { callback([]); return; }
   combinedTimeout = setTimeout(async () => {
     const results = await searchSongsFlat(query);
     callback(results);

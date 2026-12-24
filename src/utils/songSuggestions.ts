@@ -67,7 +67,26 @@ async function loadSongs(): Promise<void> {
       // 3. event_songs (twórcy events) - usually small
       try { const { data } = await supabase.from('event_songs').select('title, artist'); if (data) addUnique(data); } catch {}
 
-      // 4. community_event_songs (only active) - load IDs first (small), then songs
+      // 4. Codzienna gra (daily_challenges) — TYLKO dni do dziś, żeby
+      //    przyszłe "na zapas" piosenki nie wyciekły jako spoiler do podpowiedzi
+      try {
+        const nowD = new Date();
+        const today = new Date(nowD.getTime() - nowD.getTimezoneOffset() * 60000).toISOString().split('T')[0];
+        let fromD = 0;
+        const sizeD = 500;
+        while (true) {
+          const { data: batch } = await supabase.from('daily_challenges')
+            .select('title, artist, date')
+            .lte('date', today)
+            .range(fromD, fromD + sizeD - 1);
+          if (!batch || batch.length === 0) break;
+          addUnique(batch);
+          if (batch.length < sizeD) break;
+          fromD += sizeD;
+        }
+      } catch {}
+
+      // 5. community_event_songs (only active) - load IDs first (small), then songs
       try {
         const { data: ids } = await supabase.from('community_events').select('id').eq('status', 'active');
         if (ids && ids.length > 0) {

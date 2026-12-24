@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { audioEngine } from '../utils/audioEngine';
 import { Song, Category, GameMode } from '../constants/songs';
-import { Music, Play, RotateCcw, Volume2, Piano, Drum, ArrowLeft, VolumeX, CheckCircle, XCircle, Settings, HelpCircle, X, Lock, ChevronLeft, ChevronRight, Music2, Clock, Gift, Flame, User, Award, LogIn, Cloud, CloudOff, AlertTriangle } from 'lucide-react';
+import { Music, Play, RotateCcw, Volume2, Piano, Drum, ArrowLeft, VolumeX, CheckCircle, XCircle, Settings, HelpCircle, X, Lock, ChevronLeft, ChevronRight, Music2, Clock, Gift, Flame, User, Award, LogIn, Cloud, CloudOff, AlertTriangle, Check, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import { supabase } from '../lib/supabase';
@@ -17,6 +17,7 @@ import { AuthProvider, useAuth } from '../contexts/AuthContext';
 import AuthModal from './AuthModal';
 
 import CommunityEvents from './CommunityEvents';
+import { DAILY_GROUPS, DEFAULT_DAILY_CATEGORY, findDailyCategory, type DailyChallenge } from '../data/dailyGame';
 import ChristmasOverlay, { type ChristmasConfig, type ChristmasQuiz, type ChristmasQuizTab, type ChristmasDoor } from './ChristmasOverlay';
 
 type GameView = 'menu' | 'mode_select' | 'category_select' | 'calendar' | 'playing' | 'result';
@@ -190,6 +191,195 @@ const GameAppInner: React.FC = () => {
   const [xmasQuizTabs, setXmasQuizTabs] = useState<ChristmasQuizTab[]>([]);
   const [xmasDoors, setXmasDoors] = useState<ChristmasDoor[]>([]);
   const [showXmas, setShowXmas] = useState(false);
+  // CODZIENNA GRA — 6 kategorii, jedno wyzwanie na kategorię/dzień, archiwum + panel admina
+  const [showDaily, setShowDaily] = useState(false);
+  const [dailyCat, setDailyCat] = useState<string>(DEFAULT_DAILY_CATEGORY);
+  const [dailyDate, setDailyDate] = useState<string>(() => {
+    const n = new Date();
+    const off = n.getTimezoneOffset();
+    return new Date(n.getTime() - off * 60000).toISOString().split('T')[0];
+  });
+  // Dane wyzwań ładowane OSOBNO dla każdej kategorii (lżej dla bazy).
+  // Gracz dostaje pełne dane tylko za dni <= dzisiaj; przyszłe daty przychodzą
+  // jako same daty (do zablokowanych kafelków) — odpowiedzi "na zapas" nie
+  // trafiają do przeglądarki. Admin widzi wszystko.
+  type DailyCatData = { rows: DailyChallenge[]; future: string[] };
+  const [dailyData, setDailyData] = useState<Record<string, DailyCatData>>({});
+  const dailyDataRef = React.useRef<Record<string, DailyCatData>>({});
+  const [dailyLoading, setDailyLoading] = useState(false);
+  const [showDailyCalendar, setShowDailyCalendar] = useState(false);
+  const [dailyCalMonth, setDailyCalMonth] = useState('');
+  const [showDailyForm, setShowDailyForm] = useState(false);
+  const [dailyForm, setDailyForm] = useState({ date: '', category: DEFAULT_DAILY_CATEGORY, title: '', artist: '', youtube_url: '', preview_start: 0 });
+  const [dailySaving, setDailySaving] = useState(false);
+  const [dailyMsg, setDailyMsg] = useState<string | null>(null);
+  const fromDailyRef = React.useRef(false);
+  const isDailyAdmin = !!user && user.email === 'kamillejzak@interia.pl';
+  const isDailyAdminRef = React.useRef(isDailyAdmin);
+
+  // zmiana konta (np. logowanie admina) → wyczyść cache, żeby admin zobaczył też przyszłe dni
+  useEffect(() => {
+    isDailyAdminRef.current = isDailyAdmin;
+    dailyDataRef.current = {};
+    setDailyData({});
+  }, [isDailyAdmin]);
+
+  const DAILY_COLUMNS = 'id,date,category,title,artist,youtube_url,preview_start';
+  const dailyAllLoadedRef = React.useRef(false);
+
+  // Ładuje wszystkie 6 kategorii naraz (jedno przejście po tabeli),
+  // żeby kalendarz mógł pokazać WSZYSTKIE dni, niezależnie od kategorii.
+  const loadDaily = React.useCallback(async (cat: string, force = false): Promise<DailyCatData> => {
+    if (!force && dailyDataRef.current[cat]) return dailyDataRef.current[cat];
+    if (!force && dailyAllLoadedRef.current) return dailyDataRef.current[cat] || { rows: [], future: [] };
+    const today = getTodayDate();
+    const admin = isDailyAdminRef.current;
+    const allRows: DailyChallenge[] = [];
+    const allFuture: { date: string; category: string }[] = [];
+    try {
+      const pageSize = 1000;
+      let from = 0;
+      while (true) {
+        let q = supabase.from('daily_challenges').select(DAILY_COLUMNS).order('date', { ascending: true }).range(from, from + pageSize - 1);
+        if (!admin) q = q.lte('date', today);
+        const { data, error } = await q;
+        if (error || !data || data.length === 0) break;
+        allRows.push(...(data as DailyChallenge[]));
+        if (data.length < pageSize) break;
+        from += pageSize;
+      }
+      if (!admin) {
+        const { data: fut } = await supabase.from('daily_challenges').select('date, category').gt('date', today).order('date', { ascending: true }).limit(500);
+        (fut || []).forEach((r: any) => allFuture.push({ date: r.date, category: r.category }));
+      }
+    } catch {}
+    const map: Record<string, DailyCatData> = {};
+    const ensure = (c: string): DailyCatData => map[c] || (map[c] = { rows: [], future: [] });
+    DAILY_GROUPS.forEach(g => g.subs.forEach(sub => ensure(sub.id)));
+    allRows.forEach(r => ensure(r.category).rows.push(r));
+    allFuture.forEach(f => ensure(f.category).future.push(f.date));
+    dailyAllLoadedRef.current = true;
+    dailyDataRef.current = { ...dailyDataRef.current, ...map };
+    setDailyData(prev => ({ ...prev, ...map }));
+    return map[cat] || { rows: [], future: [] };
+  }, []);
+
+  // Wynik wyzwania z lokalnego postępu: won / lost / playing / new + numer próby
+  const dailyResult = React.useCallback((date: string, cat: string): { status: 'won' | 'lost' | 'playing' | 'new'; attempt: number } => {
+    const saved = completedDays[`event-daily-daily-${date}-${cat}`];
+    return { status: ((saved?.status as any) || 'new'), attempt: saved?.attempt || 0 };
+  }, [completedDays]);
+
+  // Wiersz z bazy → obiekt zrozumiały dla silnika gry (jak eventy)
+  const toDailyEventSong = (c: DailyChallenge) => {
+    const sub = findDailyCategory(c.category);
+    return {
+      id: `daily-${c.date}-${c.category}`,
+      title: c.title,
+      artist: c.artist || '',
+      category: sub?.group.id === 'zagraniczne' ? 'zagraniczne' : 'polskie',
+      audio_url: '',
+      youtube_url: c.youtube_url,
+      preview_start: c.preview_start || 0,
+      date: c.date,
+      label: sub?.sub.label,
+    };
+  };
+
+  // Start gry z wyzwania. Lista = wszystkie dni kategorii → strzałki boczne
+  // przechodzą tylko do ISTNIEJĄCYCH i odblokowanych dat.
+  const startDailyChallenge = (ch: DailyChallenge) => {
+    const rows = dailyDataRef.current[ch.category]?.rows ?? [ch];
+    const list = rows.map(toDailyEventSong);
+    const targetId = `daily-${ch.date}-${ch.category}`;
+    const target = list.find(sg => sg.id === targetId) ?? toDailyEventSong(ch);
+    fromDailyRef.current = true;
+    activeEventContextSlugRef.current = 'daily';
+    setEventSongs(list as any);
+    activeEventSongsRef.current = list;
+    setShowDaily(false);
+    setShowDailyCalendar(false);
+    setDailyCat(ch.category);
+    setDailyDate(ch.date);
+    startEventGame('daily', target, Math.max(1, list.findIndex(sg => sg.id === targetId) + 1), 'Codzienna gra', true);
+  };
+
+  // Przejście do kategorii/dnia: jeśli wyzwanie istnieje i jest odblokowane → gra,
+  // jeśli nie → ekran "brak wyzwania" (hub) z kategoriami i kalendarzem.
+  const goDaily = async (cat: string, date: string) => {
+    const data = await loadDaily(cat);
+    const ch = data.rows.find(r => r.date === date);
+    const playable = ch && (date <= getTodayDate() || isDailyAdminRef.current);
+    if (playable) { startDailyChallenge(ch!); return; }
+    stopMusic(); stopResultPlayer(); destroyYtPlayer();
+    setDailyCat(cat); setDailyDate(date);
+    setShowDailyCalendar(false);
+    setView('menu');
+    setShowDaily(true);
+  };
+
+  // Wejście z menu: od razu gra z dzisiejszym wyzwaniem (ostatnio wybrana kategoria)
+  const openDailyGame = async () => {
+    if (dailyLoading) return;
+    audioEngine.playUiClick();
+    setDailyLoading(true);
+    try { await goDaily(dailyCat, getTodayDate()); } finally { setDailyLoading(false); }
+  };
+
+  const openDailyCalendar = () => {
+    stopMusic();
+    setDailyCalMonth('');
+    void loadDaily(dailyCat);
+    setShowDailyCalendar(true);
+  };
+
+  const openDailyAdmin = () => {
+    stopMusic(); stopResultPlayer(); destroyYtPlayer();
+    setDailyForm(f => ({ ...f, date: f.date || getTodayDate(), category: dailyCat }));
+    setShowDailyForm(true);
+    setShowDailyCalendar(false);
+    setView('menu');
+    setShowDaily(true);
+  };
+
+  useEffect(() => {
+    if (showDaily) setDailyForm(f => (f.date ? f : { ...f, date: getTodayDate() }));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showDaily]);
+
+  // Admin: zapis wyzwania do daily_challenges (upsert po dacie+kategorii)
+  const saveDailyChallenge = async () => {
+    if (!dailyForm.date || !dailyForm.title.trim() || !dailyForm.youtube_url.trim()) {
+      setDailyMsg('❌ Wymagane: data, tytuł i link YouTube'); return;
+    }
+    setDailySaving(true); setDailyMsg(null);
+    try {
+      const { error } = await supabase.from('daily_challenges').upsert([{
+        date: dailyForm.date,
+        category: dailyForm.category,
+        title: dailyForm.title.trim(),
+        artist: dailyForm.artist.trim(),
+        youtube_url: dailyForm.youtube_url.trim(),
+        preview_start: Math.max(0, Math.floor(dailyForm.preview_start) || 0),
+      }], { onConflict: 'date,category' });
+      if (error) { setDailyMsg(`❌ ${error.message}`); }
+      else {
+        setDailyMsg(`✅ Zapisano: ${dailyForm.date} • ${findDailyCategory(dailyForm.category)?.sub.label ?? dailyForm.category}`);
+        setDailyForm(f => ({ ...f, title: '', artist: '', youtube_url: '', preview_start: 0 }));
+        await loadDaily(dailyForm.category, true);
+      }
+    } catch (e: any) { setDailyMsg(`❌ ${e.message}`); }
+    setDailySaving(false);
+    setTimeout(() => setDailyMsg(null), 4000);
+  };
+
+  // Strzałki boczne zmieniają dzień → synchronizuj kategorię/datę (kolory kategorii)
+  useEffect(() => {
+    if (activeEventSlug !== 'daily' || !currentSong) return;
+    const m = currentSong.id.match(/daily-(\d{4}-\d{2}-\d{2})-(.+)$/);
+    if (m) { setDailyDate(m[1]); setDailyCat(m[2]); }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeEventSlug, currentSong?.id]);
 
   // ZMIANA: punkty liczone lokalnie z completedDays (zamiast leaderboard_view)
   const playerPoints = React.useMemo(() => {
@@ -707,7 +897,7 @@ const GameAppInner: React.FC = () => {
   };
 
   const clearEventState = () => { eventLoadRequestRef.current++; activeEventContextSlugRef.current = ''; activeEventNameRef.current = ''; setActiveEventSlug(null); setActiveEventName(''); setActiveEventNum(1); setEventSongs([]); activeEventSongsRef.current = []; };
-  const exitToMenu = () => { stopMusic(); stopResultPlayer(); destroyYtPlayer(); audioEngine.playUiClick(); fromXmasRef.current = false; clearEventState(); setView('menu'); };
+  const exitToMenu = () => { stopMusic(); stopResultPlayer(); destroyYtPlayer(); audioEngine.playUiClick(); fromXmasRef.current = false; fromDailyRef.current = false; clearEventState(); setView('menu'); };
   const pendingCommunityEventRef = React.useRef<string | null>(null);
   const fromXmasRef = React.useRef(false);
 
@@ -737,6 +927,10 @@ const GameAppInner: React.FC = () => {
       clearEventState();
       setView('menu');
       setShowCommunity(true);
+    }
+    else if (activeEventSlug === 'daily' || fromDailyRef.current) {
+      // Codzienna gra → osobny kalendarz z kafelkami
+      openDailyCalendar();
     }
     else if (activeEventSlug === 'xmas' || fromXmasRef.current) {
       // Wyzwanie z kalendarza adwentowego → wracamy do świątecznej nakładki
@@ -917,7 +1111,7 @@ const GameAppInner: React.FC = () => {
         });
       }
       else if (effectiveCat === 'Inne') {
-        if (cleaned.trim().length >= 3) {
+        if (cleaned.trim().length >= 2) {
           searchSongsDebounced(cleaned, (results: SongSuggestion[]) => {
             const combined = mergeSortSongs(evResults.songs, results);
             setSpotifySuggestions(combined);
@@ -929,7 +1123,7 @@ const GameAppInner: React.FC = () => {
           setShowSuggestions(sorted.length > 0);
         }
       }
-      else if (cleaned.trim().length >= 3) {
+      else if (cleaned.trim().length >= 2) {
         searchSongsDebounced(cleaned, (results: SongSuggestion[]) => {
           const combined = mergeSortSongs(evResults.songs, results);
           setSpotifySuggestions(combined);
@@ -954,8 +1148,8 @@ const GameAppInner: React.FC = () => {
   const [navCooldown, setNavCooldown] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState<string>('');
 
-  const startEventGame = (eventSlug: string, eventSong: any, challengeNum: number, eventName?: string) => {
-    if (navCooldown || !eventSong) return;
+  const startEventGame = (eventSlug: string, eventSong: any, challengeNum: number, eventName?: string, force = false) => {
+    if ((navCooldown && !force) || !eventSong) return;
     // Never allow a song list from another event context.
     if (activeEventContextSlugRef.current && activeEventContextSlugRef.current !== eventSlug) return;
     setNavCooldown(true); setTimeout(() => setNavCooldown(false), 1500);
@@ -1038,7 +1232,8 @@ const GameAppInner: React.FC = () => {
 
   const startDailyGame = (date: string) => {
     if (navCooldown) return;
-    fromXmasRef.current = false; setNavCooldown(true); setTimeout(() => setNavCooldown(false), 800);
+    fromXmasRef.current = false;
+    fromDailyRef.current = false; setNavCooldown(true); setTimeout(() => setNavCooldown(false), 800);
     clearEventState();
     stopMusic(); stopResultPlayer(); destroyYtPlayer(); audioEngine.stopAll(); setGameStatus('playing'); setAttempt(0); setHistory([]); setGuessTitle(''); setGuessArtist(''); setFeedback({ title: false, artist: false }); setPartialPointsEarned(0); setCloseHint({ show: false, type: null }); setShowSuggestions(false); setSpotifySuggestions([]); setErrorMessage(null);
     const dailySong = songs.find(s => (s.date === date || (!s.date && date === new Date().toISOString().split('T')[0])) && s.category === currentCategory && s.mode === gameMode);
@@ -1104,11 +1299,35 @@ const GameAppInner: React.FC = () => {
   void streak; void _globalAlertShownThisSession;
 
   const MODE_DEFS = [
-    { id: 'klasyczny' as GameMode, icon: Music2, label: 'Daily Song', desc: 'Oryginalne brzmienie piosenki', daily: true, categories: ['Polskie', 'Zagraniczne', 'Bajki', 'Gry'] as Category[] },
+    { id: 'klasyczny' as GameMode, icon: Music2, label: 'Zwyczajne', desc: 'Oryginalne brzmienie piosenki', daily: true, categories: ['Polskie', 'Zagraniczne', 'Bajki', 'Gry'] as Category[] },
     { id: 'piano' as GameMode, icon: Piano, label: 'Piano', desc: 'Wersja na pianinie', daily: false, categories: ['Polskie', 'Zagraniczne'] as Category[] },
-    { id: 'beat' as GameMode, icon: Drum, label: 'Tylko Bit', desc: 'Sam rytm utworu', daily: false, categories: ['Polskie', 'Zagraniczne'] as Category[] },
-    { id: 'reverse' as GameMode, icon: RotateCcw, label: 'Od Tyłu', desc: 'Piosenka puszczona wspak', daily: false, categories: ['Polskie', 'Zagraniczne'] as Category[] },
+    { id: 'beat' as GameMode, icon: Drum, label: 'Bit', desc: 'Sam rytm utworu', daily: false, categories: ['Polskie', 'Zagraniczne'] as Category[] },
+    { id: 'reverse' as GameMode, icon: RotateCcw, label: 'Od tyłu', desc: 'Piosenka puszczona wspak', daily: false, categories: ['Polskie', 'Zagraniczne'] as Category[] },
   ];
+
+  // Liczba dostępnych wyzwań w każdym trybie i kategorii (liczone z już pobranych
+  // piosenek — bez dodatkowych zapytań). Liczymy unikalne dni, tak jak w kalendarzu;
+  // dni z przyszłości (jeszcze zablokowane) nie są wliczane.
+  const modeCounts = React.useMemo(() => {
+    const today = getTodayDate();
+    const seen: Record<string, Set<string>> = {};
+    songs.forEach(sg => {
+      const day = sg.date || today;
+      if (day > today) return;
+      const k = `${sg.mode}|${sg.category}`;
+      (seen[k] = seen[k] || new Set()).add(day);
+    });
+    const out: Record<string, { total: number; byCat: Record<string, number> }> = {};
+    (['klasyczny', 'piano', 'beat', 'reverse'] as GameMode[]).forEach(mode => {
+      const byCat: Record<string, number> = {};
+      (['Polskie', 'Zagraniczne', 'Bajki', 'Gry'] as Category[]).forEach(cat => {
+        byCat[cat] = seen[`${mode}|${cat}`]?.size ?? 0;
+      });
+      out[mode] = { total: Object.values(byCat).reduce((a, b) => a + b, 0), byCat };
+    });
+    return out;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [songs]);
 
   const handleModeClick = (modeId: GameMode) => { if (expandedMode === modeId) setExpandedMode(null); else { setExpandedMode(modeId); audioEngine.playUiClick(); } };
 
@@ -1128,6 +1347,36 @@ const GameAppInner: React.FC = () => {
     }
     setView('calendar');
   };
+
+  // Kategorie codziennej gry (2 grupy × 3). Kolor = wynik w wybranym dniu:
+  // zielony = odgadnięte (np. ✓ 2/6), czerwony = nieodgadnięte, żółty = w trakcie.
+  const renderDailyCategories = (onPick: (catId: string) => void, showStatus: boolean) => (
+    <div className="space-y-2.5 w-full">
+      {DAILY_GROUPS.map(g => (
+        <div key={g.id}>
+          <p className="text-white/40 text-[10px] font-black uppercase tracking-widest mb-1.5 flex items-center gap-1.5"><span>{g.emoji}</span>{g.label}</p>
+          <div className="grid grid-cols-3 gap-1.5">
+            {g.subs.map(sub => {
+              const active = dailyCat === sub.id;
+              const r = showStatus ? dailyResult(dailyDate, sub.id) : { status: 'new' as const, attempt: 0 };
+              const tone = r.status === 'won' ? 'bg-emerald-600/80 border-emerald-300/50 text-white'
+                : r.status === 'lost' ? 'bg-red-600/70 border-red-300/50 text-white'
+                : r.status === 'playing' ? 'bg-amber-500/25 border-amber-300/50 text-amber-100'
+                : active ? `${currentTheme.primary} border-white/30 text-white`
+                : 'bg-white/5 border-white/10 text-white/50 hover:bg-white/10 hover:text-white';
+              return (
+                <button key={sub.id} onClick={() => onPick(sub.id)} className={`flex flex-col items-center justify-center gap-0.5 py-2.5 px-1 rounded-xl border text-center transition-all ${tone} ${active ? 'ring-2 ring-white/80 shadow-lg' : ''}`}>
+                  <span className="text-lg leading-none">{sub.emoji}</span>
+                  <span className="text-[10px] md:text-xs font-black leading-tight">{sub.label}</span>
+                  <span className="text-[9px] font-black leading-none h-3 opacity-90">{r.status === 'won' ? `✓ ${r.attempt}/6` : r.status === 'lost' ? '✗ X/6' : r.status === 'playing' ? '⏳' : (dailyData[sub.id]?.rows.some(x => x.date === dailyDate) ? '▶' : '')}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 
   return (
     <div className={`min-h-screen bg-slate-950 bg-[radial-gradient(circle_at_top,_var(--tw-gradient-stops))] ${currentTheme.gradient} via-slate-950 to-black flex items-center justify-center overflow-x-hidden font-sans text-slate-100`}>
@@ -1233,6 +1482,191 @@ const GameAppInner: React.FC = () => {
             })();
           }}
         />}
+        {showDaily && (() => {
+          const cur = findDailyCategory(dailyCat);
+          const dateLabel = new Date(dailyDate + 'T12:00:00').toLocaleDateString('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' });
+          const data = dailyData[dailyCat];
+          const hasAny = !!data && data.rows.length > 0;
+          return (
+            <motion.div key="daily-hub" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className={`fixed inset-0 z-[100] overflow-y-auto bg-slate-950 bg-[radial-gradient(circle_at_top,_var(--tw-gradient-stops))] ${currentTheme.gradient} via-slate-950 to-black`}>
+              <div className="min-h-screen flex flex-col items-center px-4 py-8">
+                <div className="w-full max-w-xl space-y-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <button onClick={() => setShowDaily(false)} className="flex items-center gap-2 bg-white/10 hover:bg-white/20 border border-white/10 px-4 py-2.5 rounded-xl transition-all group">
+                      <ArrowLeft size={16} className="text-white/60 group-hover:text-white" />
+                      <span className="text-white/60 group-hover:text-white text-xs font-bold uppercase tracking-wider">Menu</span>
+                    </button>
+                    <button onClick={openDailyCalendar} className="flex items-center gap-2 bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 px-4 py-2.5 rounded-xl transition-all">
+                      <span className="text-sm">🗓️</span>
+                      <span className="text-amber-300 text-xs font-black uppercase tracking-wider">Kalendarz</span>
+                    </button>
+                  </div>
+
+                  <div className="text-center">
+                    <span className="text-4xl block mb-1">🎯</span>
+                    <h2 className="text-3xl font-black text-white uppercase tracking-tight">Codzienna gra</h2>
+                    <p className="text-white/40 text-xs mt-1 capitalize">{dateLabel}</p>
+                  </div>
+
+                  {renderDailyCategories((id) => { void goDaily(id, dailyDate); }, true)}
+
+                        {/* FORMULARZ ADMINA */}
+                        {isDailyAdmin && (
+                          <div className="bg-black/35 border-2 border-amber-400/40 rounded-2xl p-4 backdrop-blur-md">
+                            <button onClick={() => setShowDailyForm(v => !v)} className="w-full flex items-center justify-between gap-2 text-left">
+                              <span className="text-amber-300 text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5">🛠️ Panel administratora</span>
+                              <ChevronRight size={16} className={`text-amber-300 transition-transform ${showDailyForm ? 'rotate-90' : ''}`} />
+                            </button>
+                            {showDailyForm && (
+                              <div className="mt-4 space-y-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Data *</label>
+                                    <input type="date" value={dailyForm.date} onChange={e => setDailyForm(f => ({ ...f, date: e.target.value }))} className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm focus:border-amber-400/60 focus:outline-none" />
+                                  </div>
+                                  <div>
+                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Kategoria *</label>
+                                    <select value={dailyForm.category} onChange={e => setDailyForm(f => ({ ...f, category: e.target.value }))} className="w-full bg-slate-800 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm focus:outline-none cursor-pointer">
+                                      {DAILY_GROUPS.map(g => (
+                                        <optgroup key={g.id} label={`${g.emoji} ${g.label}`}>
+                                          {g.subs.map(sub => (<option key={sub.id} value={sub.id}>{sub.label}</option>))}
+                                        </optgroup>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Tytuł *</label>
+                                    <input type="text" value={dailyForm.title} onChange={e => setDailyForm(f => ({ ...f, title: e.target.value }))} placeholder="np. Last Christmas" className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
+                                  </div>
+                                  <div>
+                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Wykonawca</label>
+                                    <input type="text" value={dailyForm.artist} onChange={e => setDailyForm(f => ({ ...f, artist: e.target.value }))} placeholder="np. Wham!" className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Link YouTube *</label>
+                                  <input type="text" value={dailyForm.youtube_url} onChange={e => setDailyForm(f => ({ ...f, youtube_url: e.target.value }))} placeholder="https://www.youtube.com/watch?v=..." className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end">
+                                  <div>
+                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Sekunda startu</label>
+                                    <input type="number" min={0} value={dailyForm.preview_start} onChange={e => setDailyForm(f => ({ ...f, preview_start: Math.max(0, parseInt(e.target.value) || 0) }))} className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm focus:border-amber-400/60 focus:outline-none" />
+                                  </div>
+                                  <button onClick={saveDailyChallenge} disabled={dailySaving} className="bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 py-2.5 rounded-lg font-black text-sm transition-all flex items-center justify-center gap-2">
+                                    {dailySaving ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />} Zapisz wyzwanie
+                                  </button>
+                                </div>
+                                <p className="text-white/30 text-[9px]">Ten sam dzień + kategoria = nadpisanie (edytujesz istniejące wyzwanie).</p>
+                                {dailyMsg && <p className={`text-xs font-bold ${dailyMsg.startsWith('✅') ? 'text-green-400' : 'text-red-400'}`}>{dailyMsg}</p>}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+
+                  <div className="bg-white/[0.04] border border-dashed border-white/15 rounded-3xl p-8 text-center">
+                    <span className="text-4xl mb-2 block">📭</span>
+                    <p className="text-white/60 font-bold text-sm">Brak wyzwania: {cur?.sub.label}</p>
+                    <p className="text-white/30 text-xs mt-1">{dateLabel}</p>
+                    <p className="text-white/25 text-xs mt-3">
+                      {isDailyAdmin
+                        ? 'Dodaj je w panelu administratora powyżej.'
+                        : hasAny ? 'Wybierz inny dzień w kalendarzu albo inną kategorię.' : 'Wyzwania w tej kategorii pojawią się wkrótce!'}
+                    </p>
+                    {hasAny && (
+                      <button onClick={openDailyCalendar} className={`mt-4 ${currentTheme.primary} ${currentTheme.hover} text-white px-5 py-2.5 rounded-xl font-black text-sm transition-all`}>🗓️ Otwórz kalendarz</button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          );
+        })()}
+        {showDailyCalendar && (() => {
+          const today = getTodayDate();
+          const data = dailyData[dailyCat];
+          type Tile = { date: string; ch?: DailyChallenge; locked: boolean };
+          const map = new Map<string, Tile>();
+          // wszystkie dni ze wszystkich kategorii — kafelki = dni z zawartością
+          Object.values(dailyData).forEach(v => {
+            v.rows.forEach(r => {
+              const prev = map.get(r.date);
+              if (prev && prev.ch) return; // pierwszy wiersz z danej daty (podgląd statusu i tak liczymy z dailyCat)
+              map.set(r.date, { date: r.date, ch: r, locked: r.date > today });
+            });
+            v.future.forEach(d => { if (!map.has(d)) map.set(d, { date: d, locked: true }); });
+          });
+          const tiles = Array.from(map.values()).sort((x, y) => x.date.localeCompare(y.date));
+          const months = new Map<string, Tile[]>();
+          tiles.forEach(t => { const mk = t.date.substring(0, 7); if (!months.has(mk)) months.set(mk, []); months.get(mk)!.push(t); });
+          const monthKeys = Array.from(months.keys()).sort();
+          const curMk = today.substring(0, 7);
+          const activeMonth = dailyCalMonth && months.has(dailyCalMonth) ? dailyCalMonth : (months.has(curMk) ? curMk : monthKeys[monthKeys.length - 1] || '');
+          const mi = monthKeys.indexOf(activeMonth);
+          const prevMonth = monthKeys[mi - 1]; const nextMonth = monthKeys[mi + 1];
+          const monthTiles = months.get(activeMonth) || [];
+          const monthLabel = activeMonth
+            ? new Date(activeMonth + '-01T12:00:00').toLocaleDateString('pl-PL', { month: 'long', year: 'numeric' })
+            : '';
+          const cur = findDailyCategory(dailyCat);
+          return (
+            <motion.div key="daily-calendar" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className={`fixed inset-0 z-[105] overflow-y-auto bg-slate-950 bg-[radial-gradient(circle_at_top,_var(--tw-gradient-stops))] ${currentTheme.gradient} via-slate-950 to-black`}>
+              <div className="min-h-screen flex flex-col items-center px-4 py-8">
+                <div className="w-full max-w-2xl space-y-5">
+                  <button onClick={() => setShowDailyCalendar(false)} className="flex items-center gap-2 bg-white/10 hover:bg-white/20 border border-white/10 px-4 py-2.5 rounded-xl transition-all group">
+                    <ArrowLeft size={16} className="text-white/60 group-hover:text-white" />
+                    <span className="text-white/60 group-hover:text-white text-xs font-bold uppercase tracking-wider">Wróć</span>
+                  </button>
+                  <div className="text-center">
+                    <h2 className="text-3xl md:text-4xl font-black text-white uppercase tracking-widest">Kalendarz</h2>
+                    <p className={`${currentTheme.text} font-bold mt-2 uppercase tracking-tighter text-sm`}>Wyniki na kafelkach: {cur?.sub.label}</p>
+                    <p className="text-white/30 text-[10px] mt-1">Kliknij dzień — otworzy się gra z wybraną kategorią</p>
+                  </div>
+
+                  {!data ? (
+                    <div className="flex justify-center py-10"><Loader2 size={28} className="animate-spin text-white/40" /></div>
+                  ) : tiles.length === 0 ? (
+                    <div className="bg-white/5 p-8 rounded-3xl border border-white/10 text-center"><p className="text-white/40 font-bold uppercase tracking-widest">Brak wyzwań</p></div>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-3 w-full justify-center">
+                        <button disabled={!prevMonth} onClick={() => prevMonth && setDailyCalMonth(prevMonth)} className={`p-2 rounded-xl border border-white/10 transition-all ${!prevMonth ? 'opacity-0' : 'hover:bg-white/10 text-white/40 hover:text-white'}`}><ChevronLeft size={18} /></button>
+                        <div className="bg-white/5 border border-white/10 rounded-2xl px-6 py-2.5 min-w-[180px] text-center"><span className="text-white font-bold text-sm capitalize">{monthLabel}</span></div>
+                        <button disabled={!nextMonth} onClick={() => nextMonth && setDailyCalMonth(nextMonth)} className={`p-2 rounded-xl border border-white/10 transition-all ${!nextMonth ? 'opacity-0' : 'hover:bg-white/10 text-white/40 hover:text-white'}`}><ChevronRight size={18} /></button>
+                      </div>
+                      <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2.5 w-full">
+                        {monthTiles.map(t => {
+                          const catHas = dailyData[dailyCat]?.rows.some(r => r.date === t.date) ?? false;
+                          const res = catHas ? dailyResult(t.date, dailyCat) : { status: 'new' as const, attempt: 0 };
+                          const isToday = t.date === today;
+                          const d = new Date(t.date + 'T12:00:00');
+                          const resText = t.locked ? '' : res.status === 'won' ? `${res.attempt}/6` : res.status === 'lost' ? 'X/6' : res.status === 'playing' ? '⏳' : '—';
+                          const tone = t.locked ? 'bg-white/5 border-white/5 opacity-40 cursor-not-allowed'
+                            : res.status === 'won' ? 'bg-green-500/15 border-green-500/40 hover:bg-green-500/25'
+                            : res.status === 'lost' ? 'bg-red-500/15 border-red-500/40 hover:bg-red-500/25'
+                            : res.status === 'playing' ? 'bg-yellow-500/15 border-yellow-500/40 hover:bg-yellow-500/25'
+                            : isToday ? `${currentTheme.primary} border-white/50 shadow-[0_0_15px_rgba(255,255,255,0.15)]`
+                            : 'bg-white/5 border-white/10 hover:bg-white/10';
+                          return (
+                            <button key={t.date} disabled={t.locked} onClick={() => void goDaily(dailyCat, t.date)} className={`relative p-3 md:p-4 rounded-2xl border transition-all flex flex-col items-center ${tone}`}>
+                              {t.locked && <Lock size={12} className="text-white/30 absolute top-1.5 right-1.5" />}
+                              {isToday && res.status === 'new' && !t.locked && <div className="absolute -top-1.5 left-1/2 -translate-x-1/2 bg-green-500 text-white text-[6px] font-black px-1.5 py-0.5 rounded-full uppercase z-20 animate-pulse">Dziś</div>}
+                              <span className="text-[8px] uppercase font-bold text-white/40">{d.toLocaleDateString('pl-PL', { month: 'short' })}</span>
+                              <span className={`text-xl md:text-2xl font-black leading-none mt-0.5 ${res.status === 'won' ? 'text-green-300' : res.status === 'lost' ? 'text-red-300' : 'text-white/80'}`}>{d.getDate()}</span>
+                              <span className={`text-[10px] font-black mt-1 h-3 leading-none ${res.status === 'won' ? 'text-green-300' : res.status === 'lost' ? 'text-red-300' : 'text-white/40'}`}>{resText}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          );
+        })()}
         {showXmas && xmasConfig && (
           <ChristmasOverlay
             config={xmasConfig}
@@ -1543,7 +1977,7 @@ const GameAppInner: React.FC = () => {
         </button>
       )}
 
-      <div className="fixed top-4 right-4 md:top-8 md:right-8 z-40 flex flex-col items-end gap-2 max-w-[200px]">
+      <div className={`fixed top-4 right-4 md:top-8 md:right-8 z-40 flex flex-col items-end gap-2 max-w-[200px] ${view === 'playing' && activeEventSlug === 'daily' ? 'max-lg:hidden' : ''}`}>
         {!cleanMode && <div className={`px-3 py-1.5 rounded-full border border-white/10 bg-white/5 text-[8px] md:text-[10px] font-black tracking-widest ${currentTheme.text}`}>ALPHA v1.5</div>}
         {showStatsPanel && !cleanMode && (<div className="bg-black/40 backdrop-blur-md border border-white/10 rounded-2xl p-2 md:p-3 flex gap-3 md:gap-4 shadow-2xl"><div className="text-center"><div className="text-[8px] md:text-[9px] uppercase font-black text-white/30 tracking-tighter">Gry</div><div className="text-xs md:text-sm font-black text-white leading-none">{stats.total}</div></div><div className="w-[1px] bg-white/10 self-stretch" /><div className="text-center"><div className="text-[8px] md:text-[9px] uppercase font-black text-white/30 tracking-tighter">Wygrane</div><div className="text-xs md:text-sm font-black text-green-500 leading-none">{stats.wins}</div></div></div>)}
         {newsItems.length > 0 && view === 'menu' && !cleanMode && (
@@ -1594,7 +2028,7 @@ const GameAppInner: React.FC = () => {
       {/* Bottom buttons */}
       {!cleanMode && (
       <div className="fixed bottom-4 left-4 md:bottom-8 md:left-8 z-40 flex flex-col gap-2">
-        <a href="https://buymeacoffee.com/jogis" target="_blank" rel="noopener noreferrer" className="bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 backdrop-blur-md border border-white/20 rounded-2xl px-4 py-3 transition-all flex items-center gap-2 text-white shadow-lg hover:scale-105" title="Może piwko?">
+        <a href="https://tipply.pl/u/jogis" target="_blank" rel="noopener noreferrer" className="bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 backdrop-blur-md border border-white/20 rounded-2xl px-4 py-3 transition-all flex items-center gap-2 text-white shadow-lg hover:scale-105" title="Może piwko?">
           <span className="text-lg">🍺</span><span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Może piwko?</span>
         </a>
         <button onClick={() => setActiveModal('feedback')} className="bg-white/5 hover:bg-white/10 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 transition-all flex items-center gap-2 text-white/50 hover:text-white shadow-lg"><span className="text-lg">📝</span><span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Zgłoszenia</span></button>
@@ -1635,21 +2069,56 @@ const GameAppInner: React.FC = () => {
                         )}
                       </div>
                       {nickError && <p className="text-red-400 text-[10px] font-bold -mt-2 relative z-10">{nickError}</p>}
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 w-full max-w-2xl relative z-10">
-                        {MODE_DEFS.map(m => {
-                          const isExpanded = expandedMode === m.id; const Icon = m.icon;
-                          return (
-                            <motion.div key={m.id} layout className="flex flex-col">
-                              <motion.button layout onClick={() => handleModeClick(m.id)} className={`relative p-5 md:p-6 rounded-2xl border transition-all text-left group overflow-hidden ${isExpanded ? `${currentTheme.primary} border-white/20 shadow-lg` : 'bg-white/5 border-white/10 hover:bg-white/10'}`}>
-                                {m.daily && <span className="absolute top-3 right-3 text-[8px] bg-yellow-500 text-black px-2 py-0.5 rounded-full font-black uppercase tracking-wider animate-pulse">🔥 Daily</span>}
-                                {!m.daily && <span className="absolute top-3 right-3 text-[8px] bg-white/10 text-white/40 px-2 py-0.5 rounded-full font-black uppercase tracking-wider">Nie daily</span>}
-                                <div className="flex items-center gap-4"><div className={`p-3 rounded-xl ${isExpanded ? 'bg-white/20' : 'bg-white/5'} transition-all group-hover:scale-110`}><Icon size={28} className={isExpanded ? 'text-white' : currentTheme.text} /></div><div className="flex-1 min-w-0"><h3 className="text-xl font-black text-white">{m.label}</h3><p className={`text-xs mt-0.5 ${isExpanded ? 'text-white/60' : 'text-white/30'}`}>{m.desc}</p></div><ChevronRight size={20} className={`text-white/30 transition-transform ${isExpanded ? 'rotate-90' : ''}`} /></div>
-                              </motion.button>
-                              <AnimatePresence>{isExpanded && (<motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.3 }} className="overflow-hidden"><div className="pt-2 pb-1 space-y-2">{m.categories.map(cat => (<button key={cat} onClick={() => handleCategoryClick(m.id, cat)} className="w-full flex items-center gap-3 px-4 py-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-white/20 transition-all active:scale-[0.98]"><span className={`w-2 h-2 rounded-full ${currentTheme.primary}`} /><span className="text-white font-bold text-sm flex-1 text-left">{cat}</span><ChevronRight size={14} className="text-white/20" /></button>))}</div></motion.div>)}</AnimatePresence>
-                            </motion.div>
-                          );
-                        })}
+                      {/* CODZIENNA GRA */}
+                      <button onClick={() => { void openDailyGame(); }} disabled={dailyLoading} className="w-full max-w-2xl relative z-10 group disabled:opacity-70">
+                        <div className="bg-gradient-to-r from-amber-500/25 to-orange-500/20 border border-amber-400/40 hover:border-amber-300/70 rounded-2xl p-4 flex items-center gap-4 transition-all hover:scale-[1.01] active:scale-[0.99] shadow-[0_0_30px_rgba(251,191,36,0.12)]">
+                          <div className="bg-gradient-to-br from-amber-400 to-orange-600 p-3 rounded-xl shrink-0 shadow-lg group-hover:scale-110 transition-transform"><span className="text-2xl">🎯</span></div>
+                          <div className="flex-1 min-w-0 text-left">
+                            <p className="text-white font-black text-base flex items-center gap-2 uppercase tracking-wide">Codzienna gra <span className="text-[8px] bg-amber-300 text-orange-950 px-2 py-0.5 rounded-full font-black uppercase tracking-wider">NOWE</span></p>
+                            <p className="text-white/40 text-xs">{dailyLoading ? 'Ładowanie wyzwania…' : '6 kategorii, wybierz swoją i graj codziennie'}</p>
+                          </div>
+                          <ChevronRight size={18} className="text-white/20 group-hover:text-amber-300 transition-colors shrink-0" />
+                        </div>
+                      </button>
+                      {/* ZAKŁADKI TRYBÓW: Zwyczajne / Piano / Bit / Od tyłu */}
+                      <div className="w-full max-w-2xl relative z-10">
+                        <div className="grid grid-cols-4 gap-1.5 md:gap-2 bg-black/30 border border-white/10 rounded-2xl p-1.5 backdrop-blur-md shadow-xl">
+                          {MODE_DEFS.map(m => {
+                            const isActive = expandedMode === m.id; const Icon = m.icon;
+                            return (
+                              <button key={m.id} onClick={() => handleModeClick(m.id)} className={`flex flex-col items-center justify-center gap-1 py-2.5 md:py-3 px-1 rounded-xl transition-all ${isActive ? `${currentTheme.primary} text-white shadow-lg` : 'text-white/50 hover:text-white hover:bg-white/5'}`}>
+                                <Icon size={20} className={isActive ? 'text-white' : currentTheme.text} />
+                                <span className="text-[10px] md:text-xs font-black uppercase tracking-wide leading-none">{m.label}</span>
+                                <span className={`text-[9px] md:text-[10px] font-bold px-1.5 py-0.5 rounded-full leading-none ${isActive ? 'bg-white/20 text-white' : 'bg-white/10 text-white/50'}`}>{modeCounts[m.id]?.total ?? 0}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <AnimatePresence>
+                          {expandedMode && (() => {
+                            const m = MODE_DEFS.find(d => d.id === expandedMode);
+                            if (!m) return null;
+                            return (
+                              <motion.div key={m.id} initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.25 }} className="overflow-hidden">
+                                <div className="mt-2 bg-black/30 border border-white/10 rounded-2xl p-3 backdrop-blur-md">
+                                  <p className="text-white/35 text-[10px] font-bold uppercase tracking-widest text-center mb-2.5">{m.label} • {m.desc}</p>
+                                  <div className="grid grid-cols-2 gap-2">
+                                    {m.categories.map(cat => (
+                                      <button key={cat} onClick={() => handleCategoryClick(m.id, cat)} className="flex items-center gap-2 px-3 py-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-white/20 transition-all active:scale-[0.98]">
+                                        <span className={`w-2 h-2 rounded-full shrink-0 ${currentTheme.primary}`} />
+                                        <span className="text-white font-bold text-sm flex-1 text-left truncate">{cat}</span>
+                                        <span className="text-[10px] font-black text-white/50 bg-white/10 px-2 py-0.5 rounded-full">{modeCounts[m.id]?.byCat[cat] ?? 0}</span>
+                                        <ChevronRight size={14} className="text-white/20 shrink-0" />
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </motion.div>
+                            );
+                          })()}
+                        </AnimatePresence>
                       </div>
+                      {/* ŚRODEK: miejsce zarezerwowane na codzienną grę (wkrótce) */}
                       {/* Powrót do świątecznej nakładki */}
                       {xmasConfig && !showXmas && (
                         <button onClick={() => setShowXmas(true)} className="w-full max-w-2xl relative z-10 group">
@@ -1690,7 +2159,7 @@ const GameAppInner: React.FC = () => {
                   {view === 'calendar' && (
                     <div className="flex flex-col items-center gap-6 w-full max-w-2xl px-4">
                       <button onClick={() => setView('menu')} className="self-start flex items-center gap-2 bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/10 px-4 py-2.5 rounded-xl transition-all group"><ArrowLeft size={18} className="text-white/60 group-hover:text-white" /><span className="text-white/60 group-hover:text-white text-xs font-bold uppercase tracking-wider">Powrót do menu</span></button>
-                      <div className="text-center"><h2 className="text-3xl md:text-4xl font-black text-white uppercase tracking-widest">Wybierz Wyzwanie</h2><p className={`${currentTheme.text} font-bold mt-2 uppercase tracking-tighter text-sm`}>{gameMode === 'klasyczny' ? 'Daily Song' : gameMode} • {currentCategory}</p></div>
+                      <div className="text-center"><h2 className="text-3xl md:text-4xl font-black text-white uppercase tracking-widest">Wybierz Wyzwanie</h2><p className={`${currentTheme.text} font-bold mt-2 uppercase tracking-tighter text-sm`}>{MODE_DEFS.find(d => d.id === gameMode)?.label ?? gameMode} • {currentCategory}</p></div>
                       {(() => {
                         const now = new Date(); const offset = now.getTimezoneOffset();
                         const localToday = new Date(now.getTime() - (offset * 60 * 1000)).toISOString().split('T')[0];
@@ -1698,14 +2167,9 @@ const GameAppInner: React.FC = () => {
                         const allDates = Array.from(new Set(modeSongs.map(s => s.date || localToday))).sort();
                         const months = new Map<string, string[]>();
                         allDates.forEach(date => { const mk = date.substring(0, 7); if (!months.has(mk)) months.set(mk, []); months.get(mk)!.push(date); });
+                        const monthKeys = Array.from(months.keys()).sort();
                         const currentMonthKey = localToday.substring(0, 7);
-                        // Grudzień zawsze dostępny strzałką (nawet bez piosenek) —
-                        // pokazuje komunikat o kalendarzu adwentowym.
-                        const decKey = `${localToday.substring(0, 4)}-12`;
-                        const monthKeys = Array.from(new Set([...months.keys(), decKey])).sort();
-                        const activeMonth = calendarMonth && monthKeys.includes(calendarMonth)
-                          ? calendarMonth
-                          : (monthKeys.includes(currentMonthKey) ? currentMonthKey : monthKeys[monthKeys.length - 1] || '');
+                        const activeMonth = calendarMonth && months.has(calendarMonth) ? calendarMonth : (months.has(currentMonthKey) ? currentMonthKey : monthKeys[monthKeys.length - 1] || '');
                         const activeDates = months.get(activeMonth) || [];
                         const globalStartIndex = allDates.indexOf(activeDates[0] || '');
                         const monthNames: Record<string, string> = { '01': 'Styczeń', '02': 'Luty', '03': 'Marzec', '04': 'Kwiecień', '05': 'Maj', '06': 'Czerwiec', '07': 'Lipiec', '08': 'Sierpień', '09': 'Wrzesień', '10': 'Październik', '11': 'Listopad', '12': 'Grudzień' };
@@ -1715,18 +2179,7 @@ const GameAppInner: React.FC = () => {
                         return (
                           <>
                             {monthKeys.length > 0 && (<div className="flex items-center gap-3 w-full justify-center"><button disabled={!prevMonth} onClick={() => prevMonth && setCalendarMonth(prevMonth)} className={`p-2 rounded-xl border border-white/10 transition-all ${!prevMonth ? 'opacity-0' : 'hover:bg-white/10 text-white/40 hover:text-white'}`}><ChevronLeft size={18} /></button><div className="bg-white/5 border border-white/10 rounded-2xl px-6 py-2.5 min-w-[180px] text-center"><span className="text-white font-bold text-sm">{getMonthLabel(activeMonth)}</span></div><button disabled={!nextMonth} onClick={() => nextMonth && setCalendarMonth(nextMonth)} className={`p-2 rounded-xl border border-white/10 transition-all ${!nextMonth ? 'opacity-0' : 'hover:bg-white/10 text-white/40 hover:text-white'}`}><ChevronRight size={18} /></button></div>)}
-                            {activeMonth.endsWith('-12') ? (
-                              <div className="bg-gradient-to-br from-red-600/20 to-emerald-700/15 p-8 rounded-3xl border border-red-400/30 text-center w-full">
-                                <span className="text-5xl mb-3 block">🎄</span>
-                                <p className="text-white font-black text-xl uppercase tracking-wide mb-2">Grudzień niedostępny</p>
-                                <p className="text-white/50 text-sm">W grudniu gramy w <span className="text-red-300 font-bold">Kalendarzu adwentowym</span>!</p>
-                                {xmasConfig && (
-                                  <button onClick={() => { setView('menu'); setShowXmas(true); }} className="mt-4 bg-red-600 hover:bg-red-500 text-white px-6 py-3 rounded-2xl font-black text-sm transition-all inline-flex items-center gap-2 shadow-lg">
-                                    🎁 PRZEJDŹ DO KALENDARZA
-                                  </button>
-                                )}
-                              </div>
-                            ) : activeDates.length === 0 ? (<div className="bg-white/5 p-8 rounded-3xl border border-white/10 text-center w-full"><p className="text-white/40 mb-2 font-bold uppercase tracking-widest">Brak wyzwań</p></div>) : (
+                            {activeDates.length === 0 ? (<div className="bg-white/5 p-8 rounded-3xl border border-white/10 text-center w-full"><p className="text-white/40 mb-2 font-bold uppercase tracking-widest">Brak wyzwań</p></div>) : (
                               <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2.5 w-full">
                                 {activeDates.map((date, index) => {
                                   const globalIndex = globalStartIndex + index; const dayKey = `${date}-${gameMode}-${currentCategory}`; const session = completedDays[dayKey]; const isToday = date === localToday; const isFuture = date > localToday; const dayNum = date.split('-')[2];
@@ -1786,13 +2239,35 @@ const GameAppInner: React.FC = () => {
                       </>)}
                     <div className="flex flex-col items-center gap-6 w-full max-w-xl z-10 py-4 px-4">
                       <div id="yt-game-player" className="hidden" />
+                      {activeEventSlug === 'daily' ? (
+                        <>
+                          <div className="w-full flex justify-between items-center mb-1 gap-2 mt-10 lg:mt-0">
+                            <button onClick={exitToMenu} className="flex items-center gap-2 bg-white/10 hover:bg-white/20 border border-white/10 px-3 py-2 rounded-xl transition-all group"><ArrowLeft size={16} className="text-white/60 group-hover:text-white" /><span className="text-white/60 group-hover:text-white text-[10px] md:text-xs font-bold uppercase tracking-wider">Menu</span></button>
+                            <div className="flex items-center gap-2 bg-white/5 p-2 rounded-xl shrink-0">{volume === 0 ? <VolumeX size={14}/> : <Volume2 size={14}/>}<input type="range" min="0" max="1" step="0.01" value={volume} onChange={(e) => updateVolume(parseFloat(e.target.value))} className="w-14 md:w-20 h-1 accent-white" /></div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {isDailyAdmin && <button onClick={openDailyAdmin} title="Panel administratora" className="bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 px-2.5 py-2 rounded-xl text-sm transition-all">🛠️</button>}
+                              <button onClick={openDailyCalendar} className="flex items-center gap-1.5 bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 px-3 py-2 rounded-xl transition-all"><span className="text-sm">🗓️</span><span className="text-amber-300 text-[10px] md:text-xs font-black uppercase tracking-wider">Kalendarz</span></button>
+                            </div>
+                          </div>
+                          {renderDailyCategories((id) => { void goDaily(id, dailyDate); }, true)}
+                        </>
+                      ) : (
                       <div className="w-full flex justify-between items-center mb-2 gap-2">
                         <button onClick={goToCalendar} className="flex items-center gap-2 bg-white/10 hover:bg-white/20 border border-white/10 px-3 py-2 rounded-xl transition-all group"><ArrowLeft size={16} className="text-white/60 group-hover:text-white" /><span className="text-white/60 group-hover:text-white text-[10px] md:text-xs font-bold uppercase tracking-wider">Powrót</span></button>
                         <button onClick={exitToMenu} className="flex items-center gap-2 hover:opacity-80 transition-opacity group"><div className={`${currentTheme.primary} p-1.5 rounded-lg`}><Music size={14} className="text-white" /></div><span className="text-white/40 group-hover:text-white text-[10px] md:text-xs font-black uppercase tracking-tight transition-colors">Co Jest Grane?</span></button>
                         <div className="flex items-center gap-2 bg-white/5 p-2 rounded-xl shrink-0">{volume === 0 ? <VolumeX size={14}/> : <Volume2 size={14}/>}<input type="range" min="0" max="1" step="0.01" value={volume} onChange={(e) => updateVolume(parseFloat(e.target.value))} className="w-16 md:w-20 h-1 accent-white" /></div>
                       </div>
+                      )}
                       <div className="w-full flex gap-2 mb-4">{[0,1,2,3,4,5].map(idx => (<div key={idx} className={`h-3 flex-1 rounded-full transition-all ${idx < attempt ? (activeEventSlug ? 'bg-yellow-500/40' : 'bg-white/30') : idx === attempt ? (activeEventSlug ? 'bg-yellow-500 animate-pulse' : `${currentTheme.primary} animate-pulse`) : 'bg-white/10'}`} />))}</div>
-                      {activeEventSlug ? (
+                      {activeEventSlug === 'daily' ? (
+                        <>
+                          <div className="bg-gradient-to-r from-amber-500/20 to-orange-500/20 border border-amber-400/30 rounded-2xl px-5 py-2 mb-2">
+                            <span className="text-amber-300 text-[9px] font-black uppercase tracking-widest">🎯 Codzienna gra • {findDailyCategory(dailyCat)?.sub.label}</span>
+                          </div>
+                          <motion.div initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} key={`daily-${currentSong?.id}`} className="text-3xl font-black uppercase tracking-[0.15em] text-white mb-1 text-center">{new Date((currentSong?.date || dailyDate) + 'T12:00:00').toLocaleDateString('pl-PL', { day: 'numeric', month: 'long' })}</motion.div>
+                          <div className="text-amber-300/70 text-xs font-bold uppercase tracking-widest mb-2">Wyzwanie #{pEvIdx >= 0 ? pEvIdx + 1 : 1}</div>
+                        </>
+                      ) : activeEventSlug ? (
                         <>
                           <div className={`bg-gradient-to-r ${activeEventSlug.startsWith('community-') ? 'from-indigo-500/20 to-cyan-500/20 border-indigo-500/30' : 'from-yellow-500/20 to-orange-500/20 border-yellow-500/30'} border rounded-2xl px-5 py-2 mb-2`}>
                             <span className={`${activeEventSlug.startsWith('community-') ? 'text-indigo-400' : 'text-yellow-400'} text-[9px] font-black uppercase tracking-widest`}>{activeEventSlug.startsWith('community-') ? '🌍' : '🎪'} {activeEventName}</span>
@@ -1803,7 +2278,7 @@ const GameAppInner: React.FC = () => {
                       ) : (
                         <>
                           <motion.div initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} key={challengeNumberP} className="text-3xl font-black uppercase tracking-[0.2em] text-white mb-4 drop-shadow-[0_0_15px_rgba(255,255,255,0.2)]">WYZWANIE #{challengeNumberP}</motion.div>
-                          <div className={`${currentTheme.text} text-xs font-bold uppercase tracking-widest mb-2`}>{currentCategory} • {gameMode === 'klasyczny' ? 'Daily' : gameMode}</div>
+                          <div className={`${currentTheme.text} text-xs font-bold uppercase tracking-widest mb-2`}>{currentCategory} • {MODE_DEFS.find(d => d.id === gameMode)?.label ?? gameMode}</div>
                         </>
                       )}
                       {currentSong?.gatunek && <span className="inline-block bg-white/10 border border-white/10 text-white/60 text-[10px] font-bold px-3 py-1 rounded-full mb-3 uppercase tracking-wider">{currentSong.gatunek}</span>}
@@ -1940,8 +2415,14 @@ const GameAppInner: React.FC = () => {
                           </div>
                         );
                       })()}
+                      {activeEventSlug === 'daily' && (
+                        <div className="mb-5 text-left">
+                          <p className="text-[10px] uppercase tracking-widest text-white/40 mb-2 font-bold text-center">Zagraj w inną kategorię</p>
+                          {renderDailyCategories((id) => { void goDaily(id, dailyDate); }, true)}
+                        </div>
+                      )}
                       <div className="space-y-3">
-                        <button onClick={goToCalendar} className="w-full bg-white text-slate-950 py-4 rounded-2xl font-black text-base hover:scale-[1.02] active:scale-95 transition-all shadow-xl uppercase">{fromXmasRef.current ? 'Wróć do kalendarza' : 'Wybierz wyzwanie'}</button>
+                        <button onClick={goToCalendar} className="w-full bg-white text-slate-950 py-4 rounded-2xl font-black text-base hover:scale-[1.02] active:scale-95 transition-all shadow-xl uppercase">{fromXmasRef.current ? 'Wróć do kalendarza' : activeEventSlug === 'daily' ? '🗓️ Kalendarz' : 'Wybierz wyzwanie'}</button>
                         {!fromXmasRef.current && (
                           <button onClick={exitToMenu} className="w-full bg-white/10 border border-white/10 text-white py-3 rounded-2xl font-bold text-xs hover:bg-white/20 transition-all uppercase tracking-widest">Strona główna</button>
                         )}
