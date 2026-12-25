@@ -51,7 +51,7 @@ export async function searchMovies(query: string): Promise<MovieSuggestion[]> {
     const normPl = normalizeForSearch(b.title_pl);
     const normEn = normalizeForSearch(b.title);
     return fuzzyIncludes(normPl, normalizedQuery) || fuzzyIncludes(normEn, normalizedQuery);
-  }).slice(0, 8).map(b => ({ title: b.title_pl, originalTitle: b.title_pl !== b.title ? b.title : undefined, year: b.year || undefined }));
+  }).slice(0, 25).map(b => ({ title: b.title_pl, originalTitle: b.title_pl !== b.title ? b.title : undefined, year: b.year || undefined }));
 }
 
 export function searchMoviesDebounced(query: string, callback: (results: MovieSuggestion[]) => void): void {

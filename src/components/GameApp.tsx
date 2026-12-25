@@ -9,7 +9,7 @@ import confetti from 'canvas-confetti';
 import { supabase } from '../lib/supabase';
 import { MovieSuggestion, GameSuggestion, searchMoviesDebounced } from '../utils/suggestions';
 import { searchGamesLocalDebounced, preloadGameSuggestions } from '../utils/gameSuggestions';
-import { SongSuggestion, searchSongsDebounced, preloadSongSuggestions } from '../utils/songSearch';
+import { SongSuggestion, searchSongsDebounced, preloadSongSuggestions, rankSuggestions } from '../utils/songSearch';
 import { COUNTRIES, COUNTRY_CONTINENTS } from '../data/countries';
 import { syncPeriodScores, fetchTopScores, fetchMyRank, computeLocalPeriodPoints, computePeriodPointsFor, getPastPeriods, getMonthKey, recordDailyReward, type TopEntry } from '../utils/periodLeaderboard';
 import PlayerProfile from './PlayerProfile';
@@ -718,8 +718,9 @@ const GameAppInner: React.FC = () => {
           .limit(1)
           .maybeSingle();
         if (!cfg) return;
+        // Nakładka NIE otwiera się sama — wchodzi się przez kafelek
+        // (menu główne lub zakładka Eventy twórcy).
         setXmasConfig(cfg as ChristmasConfig);
-        setShowXmas(true);
         const [{ data: doors }, { data: quizzes }, { data: tabs }] = await Promise.all([
           supabase.from('christmas_doors').select('id, day, label, title, artist, audio_url, youtube_url, preview_start, category, event_slug, song_id').order('day'),
           supabase.from('christmas_quizzes').select('id, title, description, youtube_url, thumbnail_url, emoji, order_index, category').eq('aktywny', true).order('order_index'),
@@ -1082,7 +1083,7 @@ const GameAppInner: React.FC = () => {
       const title = (s.title || '').toLowerCase();
       const artist = (s.artist || '').toLowerCase();
       return title.includes(q) || artist.includes(q) || q.split(' ').some((w: string) => w.length > 2 && (title.includes(w) || artist.includes(w)));
-    }).sort((a: any, b: any) => (a.title || '').localeCompare(b.title || ''));
+    }).sort((a: any, b: any) => (a.title || '').localeCompare(b.title || '', 'pl'));
     if (cat === 'Bajki') return { movies: matched.map((s: any) => ({ title: s.title })), games: [], songs: [] };
     if (cat === 'Gry') return { movies: [], games: matched.map((s: any) => ({ title: s.title })), songs: [] };
     return { movies: [], games: [], songs: matched.map((s: any) => ({ title: s.title, artist: s.artist || '' })) };
@@ -1106,23 +1107,16 @@ const GameAppInner: React.FC = () => {
     if (cleaned.trim().length >= 2) {
       const evResults = activeEventSlug ? searchEventSongsLocal(cleaned, effectiveCat) : { movies: [], games: [], songs: [] };
 
-      // Helper: merge + dedupe + sort alphabetically (prevents event songs appearing first)
-      const mergeSortTitles = <T extends { title: string }>(a: T[], b: T[]): T[] => {
-        const seen = new Set<string>();
-        const out: T[] = [];
-        [...a, ...b].forEach(item => { const k = item.title.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(item); } });
-        return out.sort((x, y) => x.title.localeCompare(y.title, 'pl'));
-      };
-      const mergeSortSongs = (a: SongSuggestion[], b: SongSuggestion[]): SongSuggestion[] => {
-        const seen = new Set<string>();
-        const out: SongSuggestion[] = [];
-        [...a, ...b].forEach(item => { const k = `${item.title}|${item.artist}`.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(item); } });
-        return out.sort((x, y) => x.title.localeCompare(y.title, 'pl'));
-      };
+      // Helper: merge + dedupe + RANK by relevance.
+      // Kolejnosc: pelna zgodnosc -> poczatek tytulu/wykonawcy -> poczatek ktoregolwiek
+      // slowa -> dowolne miejsce, a przy rownej trafnosci alfabetycznie. Ranking liczy sie
+      // tylko od wpisanego tekstu, wiec nie ujawnia kolejnosci piosenek w evencie.
+      const mergeRank = <T extends { title: string; artist?: string | null }>(a: T[], b: T[]): T[] =>
+        rankSuggestions(cleaned, [...a, ...b], 30);
 
       if (effectiveCat === 'Bajki') {
         searchMoviesDebounced(cleaned, (results: MovieSuggestion[]) => {
-          const combined = mergeSortTitles(evResults.movies, results);
+          const combined = mergeRank(evResults.movies, results);
           setMovieSuggestions(combined);
           setShowSuggestions(combined.length > 0);
         });
@@ -1131,7 +1125,7 @@ const GameAppInner: React.FC = () => {
         // Tylko lokalne podpowiedzi (tabela game_suggestions) — RAWG wyłączony,
         // oszczędza transfer Edge Functions.
         searchGamesLocalDebounced(cleaned, (localResults: GameSuggestion[]) => {
-          const combined = mergeSortTitles(evResults.games, localResults);
+          const combined = mergeRank(evResults.games, localResults);
           setGameSuggestions(combined);
           setShowSuggestions(combined.length > 0);
         });
@@ -1139,25 +1133,25 @@ const GameAppInner: React.FC = () => {
       else if (effectiveCat === 'Inne') {
         if (cleaned.trim().length >= 2) {
           searchSongsDebounced(cleaned, (results: SongSuggestion[]) => {
-            const combined = mergeSortSongs(evResults.songs, results);
+            const combined = mergeRank(evResults.songs, results);
             setSpotifySuggestions(combined);
             setShowSuggestions(combined.length > 0);
           });
         } else {
-          const sorted = mergeSortSongs(evResults.songs, []);
+          const sorted = mergeRank(evResults.songs, []);
           setSpotifySuggestions(sorted);
           setShowSuggestions(sorted.length > 0);
         }
       }
       else if (cleaned.trim().length >= 2) {
         searchSongsDebounced(cleaned, (results: SongSuggestion[]) => {
-          const combined = mergeSortSongs(evResults.songs, results);
+          const combined = mergeRank(evResults.songs, results);
           setSpotifySuggestions(combined);
           setShowSuggestions(combined.length > 0);
         });
       }
       else {
-        const sorted = mergeSortSongs(evResults.songs, []);
+        const sorted = mergeRank(evResults.songs, []);
         setSpotifySuggestions(sorted);
         setShowSuggestions(sorted.length > 0);
       }
@@ -1817,6 +1811,26 @@ const GameAppInner: React.FC = () => {
                   <div className="flex gap-2 flex-wrap">
                     {(['all', 'new', 'started', 'done'] as const).map(f => (<button key={f} onClick={() => setEventFilter(f)} className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${eventFilter === f ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30' : 'bg-white/5 text-white/30 hover:bg-white/10 border border-white/5'}`}>{f === 'all' ? 'Wszystkie' : f === 'done' ? '✅ Ukończone' : f === 'started' ? '⏳ Zaczęte' : '🆕 Nowe'}</button>))}
                   </div>
+                  {/* Świąteczna edycja jako osobny kafelek pośród eventów twórcy */}
+                  {xmasConfig && (
+                    <button onClick={() => setShowXmas(true)} className="w-full group">
+                      <div className="relative bg-gradient-to-r from-red-600/25 via-rose-700/20 to-emerald-700/20 border border-red-400/40 hover:border-amber-300/70 rounded-3xl p-6 text-left transition-all hover:scale-[1.01] active:scale-[0.99] overflow-hidden shadow-[0_0_35px_rgba(239,68,68,0.15)]">
+                        <span className="pointer-events-none absolute -top-6 -right-2 text-7xl opacity-15 select-none">❄️</span>
+                        <div className="flex items-center gap-4">
+                          <div className="bg-gradient-to-br from-red-600 to-rose-800 p-3 rounded-xl shrink-0 shadow-lg group-hover:scale-110 transition-transform"><span className="text-3xl">🎄</span></div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-white font-black text-xl flex items-center gap-2 flex-wrap">
+                              {xmasConfig.title || 'Świąteczna Edycja'}
+                              <span className="text-[8px] bg-amber-300 text-red-950 px-2 py-0.5 rounded-full font-black uppercase tracking-wider animate-pulse">Limitowane</span>
+                            </p>
+                            <p className="text-white/50 text-sm mt-1 line-clamp-2">{xmasConfig.subtitle || 'Kalendarz adwentowy i świąteczne quizy!'}</p>
+                            <p className="text-amber-300/80 text-[10px] font-bold uppercase tracking-widest mt-2">🎁 24 okienka • 🎬 quizy • 💸 konkurs</p>
+                          </div>
+                          <ChevronRight size={20} className="text-white/25 group-hover:text-amber-300 transition-colors shrink-0" />
+                        </div>
+                      </div>
+                    </button>
+                  )}
                   {events.length === 0 ? (
                     <div className="text-center py-16"><span className="text-5xl mb-4 block">🔜</span><p className="text-white/30 text-lg font-bold">Brak aktywnych eventów</p></div>
                   ) : (
@@ -2151,7 +2165,7 @@ const GameAppInner: React.FC = () => {
                         </AnimatePresence>
                       </div>
                       {/* ŚRODEK: miejsce zarezerwowane na codzienną grę (wkrótce) */}
-                      {/* Powrót do świątecznej nakładki */}
+                      {/* Wejście do świątecznej edycji z menu głównego */}
                       {xmasConfig && !showXmas && (
                         <button onClick={() => setShowXmas(true)} className="w-full max-w-2xl relative z-10 group">
                           <div className="bg-gradient-to-r from-red-600/30 to-emerald-700/25 border border-red-400/40 hover:border-amber-300/60 rounded-2xl p-4 flex items-center gap-4 transition-all hover:scale-[1.01] active:scale-[0.99]">
@@ -2341,7 +2355,7 @@ const GameAppInner: React.FC = () => {
                         <div className="bg-white/5 border-2 rounded-2xl transition-all p-1 border-white/10 focus-within:border-white/30">
                           <div className="flex items-center px-4 py-3"><input type="text" placeholder={isTitleOnlyMode ? (effectiveCategory === 'Gry' ? "🎮 Wpisz nazwę gry..." : effectiveCategory === 'Kraj' ? "🌍 Wpisz nazwę kraju..." : effectiveCategory === 'Inne' ? "🌟 Wpisz odpowiedź..." : "🎬 Wpisz nazwę bajki/filmu...") : "🎵 Wpisz tytuł i wykonawcę..."} value={guessTitle} onChange={(e) => handleGuessInput(e.target.value)} onKeyDown={(e) => { handleKeyDown(e); if (e.key === 'Enter') setShowSuggestions(false); }} onFocus={() => { if (effectiveCategory === 'Kraj') { handleGuessInput(guessTitle); } else if (spotifySuggestions.length > 0 || movieSuggestions.length > 0 || gameSuggestions.length > 0 || countrySuggestions.length > 0) setShowSuggestions(true); }} onBlur={() => setTimeout(() => setShowSuggestions(false), 200)} disabled={feedback.title && feedback.artist} maxLength={MAX_GUESS_LENGTH} className="w-full bg-transparent outline-none text-lg font-bold text-white placeholder:text-white/20" /></div>
                           {showSuggestions && spotifySuggestions.length > 0 && gameStatus === 'playing' && effectiveCategory !== 'Bajki' && effectiveCategory !== 'Gry' && effectiveCategory !== 'Kraj' && (
-                            <div className="mx-2 mb-1 bg-slate-800 border border-white/10 rounded-xl overflow-hidden max-h-56 overflow-y-auto">{spotifySuggestions.map((s, i) => (<button key={i} onClick={() => selectSuggestion(s)} className="w-full flex items-center gap-3 px-3 py-2 hover:bg-white/10 transition-all text-left border-b border-white/5 last:border-0"><div className="min-w-0"><p className="text-white text-xs font-bold truncate">{s.title}</p><p className="text-white/40 text-[10px] truncate">{s.artist}</p></div></button>))}</div>
+                            <div className="mx-2 mb-1 bg-slate-800 border border-white/10 rounded-xl overflow-hidden max-h-64 sm:max-h-80 overflow-y-auto overscroll-contain">{spotifySuggestions.map((s, i) => (<button key={i} onClick={() => selectSuggestion(s)} className="w-full flex items-center gap-3 px-3 py-2 hover:bg-white/10 transition-all text-left border-b border-white/5 last:border-0"><div className="min-w-0"><p className="text-white text-xs font-bold truncate">{s.title}</p><p className="text-white/40 text-[10px] truncate">{s.artist}</p></div></button>))}</div>
                           )}
                           {showSuggestions && movieSuggestions.length > 0 && gameStatus === 'playing' && effectiveCategory === 'Bajki' && (
                             <div className="mx-2 mb-1 bg-slate-800 border border-white/10 rounded-xl overflow-hidden max-h-56 overflow-y-auto">{movieSuggestions.map((s, i) => (<button key={i} onClick={() => selectMovieSuggestion(s)} className="w-full flex items-center gap-3 px-3 py-2 hover:bg-white/10 transition-all text-left border-b border-white/5 last:border-0"><div className="min-w-0"><p className="text-white text-xs font-bold truncate">{s.title}</p></div></button>))}</div>

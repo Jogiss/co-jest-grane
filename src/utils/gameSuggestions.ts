@@ -47,7 +47,7 @@ export async function searchGamesLocal(query: string): Promise<GameSuggestion[]>
         return dist <= 1;
       });
     });
-  }).slice(0, 12).map(game => ({ title: game }));
+  }).slice(0, 25).map(game => ({ title: game }));
 }
 
 let gameSearchTimeout: ReturnType<typeof setTimeout> | null = null;

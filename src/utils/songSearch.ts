@@ -1,34 +1,94 @@
+// ============================================================
+// WYSZUKIWANIE PODPOWIEDZI — lokalnie natychmiast, zdalnie doklejane
+// ------------------------------------------------------------
+// Poprzednio: debounce 700 ms + czekanie na odpowiedź Edge Function
+// (Spotify) ZANIM cokolwiek wyświetlono → ~1 s opóźnienia.
+// Teraz: pula z pamięci (songSuggestions) oddajemy od razu (0 ms),
+// a wyniki Spotify dołączamy drugą transmisją, gdy już przyjdą.
+// ============================================================
+
 import { searchSpotify, isSpotifyLimited, type SpotifySuggestion } from './spotify';
-import { searchSongSuggestions as searchLocal, preloadSongSuggestions } from './songSuggestions';
+import {
+  searchSongSuggestions as searchLocalPool,
+  rankSuggestions,
+  preloadSongSuggestions,
+  SUGGESTION_LIMIT,
+} from './songSuggestions';
 
 export type SongSuggestion = SpotifySuggestion;
 
-let combinedTimeout: ReturnType<typeof setTimeout> | null = null;
+let remoteTimer: ReturnType<typeof setTimeout> | null = null;
+let currentQuery = '';
+let lastLocal: SongSuggestion[] = [];
+let lastLocalFor = '';
 
-export async function searchSongs(query: string): Promise<{ spotify: SongSuggestion[]; local: SongSuggestion[] }> {
-  if (!query || query.trim().length < 2) return { spotify: [], local: [] };
-  const localResults = await searchLocal(query);
-  let spotifyResults: SongSuggestion[] = [];
-  if (!isSpotifyLimited()) {
-    try { spotifyResults = await searchSpotify(query); } catch {}
+/** Łączy listy bez duplikatów (pierwszeństwo dla tej podanej jako pierwsza). */
+function mergeUnique<T extends { title: string; artist?: string | null }>(primary: T[], secondary: T[], limit: number): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of [...primary, ...secondary]) {
+    const key = `${String(item.title || '').toLowerCase()}|${String(item.artist || '').toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= limit) break;
   }
-  return { spotify: spotifyResults, local: localResults };
+  return out;
 }
 
-export async function searchSongsFlat(query: string): Promise<SongSuggestion[]> {
-  const { spotify, local } = await searchSongs(query);
-  const spotifyTitles = new Set(spotify.map(r => `${r.title}|${r.artist}`.toLowerCase()));
-  const uniqueLocal = local.filter(s => !spotifyTitles.has(`${s.title}|${s.artist}`.toLowerCase()));
-  return [...spotify, ...uniqueLocal];
+/**
+ * Wyszukuje podpowiedzi dla bieżącego tekstu.
+ * Callback może zostać wywołany DWUKROTNIE: raz lokalnie (natychmiast),
+ * raz ponownie z dołączonymi wynikami Spotify — stąd bezpieczne nadpisanie listy.
+ */
+export function searchSongsDebounced(
+  query: string,
+  callback: (results: SongSuggestion[]) => void,
+  limit = SUGGESTION_LIMIT
+): void {
+  const q = (query || '').trim();
+  currentQuery = q;
+
+  if (remoteTimer) { clearTimeout(remoteTimer); remoteTimer = null; }
+
+  if (q.length < 2) {
+    lastLocal = [];
+    lastLocalFor = '';
+    callback([]);
+    return;
+  }
+
+  // 1) LOCAL FIRST — filtrowanie w pamięci, bez debounce'u i bez sieci
+  void searchLocalPool(q, limit).then((local) => {
+    if (currentQuery !== q) return; // gracz już zdążył zmienić tekst
+    lastLocal = local;
+    lastLocalFor = q;
+    callback(local);
+  }).catch(() => {});
+
+  // 2) Spotify — opcjonalne rozszerzenie puli, doklejane po pobraniu.
+  //    Małe opóźnienie, żeby nie wysyłać zapytania przy każdym klawiszu.
+  remoteTimer = setTimeout(() => {
+    if (currentQuery !== q || isSpotifyLimited()) return;
+    void searchSpotify(q).then((sp) => {
+      if (currentQuery !== q || sp.length === 0) return;
+      const localForSameQuery = lastLocalFor === q ? lastLocal : [];
+      // najpierw nasza baza (to z niej są prawdziwe odpowiedzi gry), potem Spotify
+      callback(mergeUnique(localForSameQuery, sp, limit));
+    }).catch(() => {});
+  }, 260);
 }
 
-export function searchSongsDebounced(query: string, callback: (results: SongSuggestion[]) => void): void {
-  if (combinedTimeout) clearTimeout(combinedTimeout);
-  if (!query || query.trim().length < 2) { callback([]); return; }
-  combinedTimeout = setTimeout(async () => {
-    const results = await searchSongsFlat(query);
-    callback(results);
-  }, 700);
+/** Wersja zwracająca samą listę (bez strumieniowania) — zachowana dla kompatybilności. */
+export async function searchSongsFlat(query: string, limit = SUGGESTION_LIMIT): Promise<SongSuggestion[]> {
+  const q = (query || '').trim();
+  if (q.length < 2) return [];
+  const local = await searchLocalPool(q, limit);
+  let spotify: SongSuggestion[] = [];
+  if (!isSpotifyLimited()) {
+    try { spotify = await searchSpotify(q); } catch { spotify = []; }
+  }
+  return mergeUnique(local, spotify, limit);
 }
 
-export { preloadSongSuggestions };
+export { rankSuggestions, preloadSongSuggestions };
