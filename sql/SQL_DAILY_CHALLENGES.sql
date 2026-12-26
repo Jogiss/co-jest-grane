@@ -16,9 +16,14 @@ CREATE TABLE IF NOT EXISTS daily_challenges (
   UNIQUE (date, category)
 );
 
--- Dostępne kategorie (muszą się zgadzać z grą):
---   hiphop-rap, disco-polo, klasyki-pop      (Polskie)
---   world-song, rockowe-klasyki, lata-90     (Zagraniczne)
+-- Dostępne kategorie (muszą się zgadzać z grą; kolumna category to zwykły tekst,
+-- więc nowe kategorie NIE wymagają zmian w bazie):
+--   hiphop-rap, disco-polo, klasyki-pop, vixa*       (Polskie)
+--   world-song, rockowe-klasyki, lata-90, k-pop*     (Zagraniczne; rockowe-klasyki = "Rock/Alternative" w grze)
+--   gry*, bajki*, inne*                              (Pozostałe)
+--   * = chip widać tylko w dniach, w których dodano wpis
+--   Tytuł + wykonawca wymagane wszędzie, poza gry i bajki (tam sama nazwa;
+--   podpowiedzi z game_suggestions / bajki_suggestions).
 
 -- RLS: każdy może czytać, wpisywać może... w praktyce panel administratora
 -- jest schowany w interfejsie (tylko Twoje konto widzi formularz).

@@ -17,7 +17,7 @@ import { AuthProvider, useAuth } from '../contexts/AuthContext';
 import AuthModal from './AuthModal';
 
 import CommunityEvents from './CommunityEvents';
-import { DAILY_GROUPS, DEFAULT_DAILY_CATEGORY, findDailyCategory, type DailyChallenge } from '../data/dailyGame';
+import { DAILY_GROUPS, DEFAULT_DAILY_CATEGORY, findDailyCategory, isTitleOnlyDailyCategory, dailyEngineCategory, type DailyChallenge } from '../data/dailyGame';
 import ChristmasOverlay, { type ChristmasConfig, type ChristmasQuiz, type ChristmasQuizTab, type ChristmasDoor } from './ChristmasOverlay';
 
 type GameView = 'menu' | 'mode_select' | 'category_select' | 'calendar' | 'playing' | 'result';
@@ -218,6 +218,9 @@ const GameAppInner: React.FC = () => {
   const fromDailyRef = React.useRef(false);
   const isDailyAdmin = !!user && user.email === 'kamillejzak@interia.pl';
   const isDailyAdminRef = React.useRef(isDailyAdmin);
+  const dailyFormTitleOnly = isTitleOnlyDailyCategory(dailyForm.category);
+  // Wykonawca jest wymagany wszędzie poza grami i bajkami (tam zgaduje się samą nazwę)
+  const dailyFormNeedsArtist = !dailyFormTitleOnly;
 
   // zmiana konta (np. logowanie admina) → wyczyść cache, żeby admin zobaczył też przyszłe dni
   useEffect(() => {
@@ -278,8 +281,8 @@ const GameAppInner: React.FC = () => {
     return {
       id: `daily-${c.date}-${c.category}`,
       title: c.title,
-      artist: c.artist || '',
-      category: sub?.group.id === 'zagraniczne' ? 'zagraniczne' : 'polskie',
+      artist: isTitleOnlyDailyCategory(c.category) ? '' : (c.artist || ''),
+      category: dailyEngineCategory(c.category),
       audio_url: '',
       youtube_url: c.youtube_url,
       preview_start: c.preview_start || 0,
@@ -308,13 +311,25 @@ const GameAppInner: React.FC = () => {
 
   // Przejście do kategorii/dnia: jeśli wyzwanie istnieje i jest odblokowane → gra,
   // jeśli nie → ekran "brak wyzwania" (hub) z kategoriami i kalendarzem.
-  const goDaily = async (cat: string, date: string) => {
-    const data = await loadDaily(cat);
-    const ch = data.rows.find(r => r.date === date);
+  const goDaily = async (cat: string, date: string, fallback = false) => {
+    await loadDaily(cat);
+    const find = (c: string) => dailyDataRef.current[c]?.rows.find(r => r.date === date);
+    let ch = find(cat);
+    // Wejście z menu / kalendarza: jeśli wybrana kategoria nie ma tego dnia wyzwania,
+    // bierzemy pierwszą, która je ma (kolejność jak na chipach). Kliknięcie konkretnego
+    // chipa NIE przeskakuje — tam gracz wybrał kategorię świadomie.
+    if (!ch && fallback) {
+      for (const sub of DAILY_GROUPS.flatMap(g => g.subs)) {
+        const r = find(sub.id);
+        if (r) { ch = r; break; }
+      }
+    }
     const playable = ch && (date <= getTodayDate() || isDailyAdminRef.current);
     if (playable) { startDailyChallenge(ch!); return; }
     stopMusic(); stopResultPlayer(); destroyYtPlayer();
-    setDailyCat(cat); setDailyDate(date);
+    // kategoria dodatkowa bez wyzwania nie ma swojego chipa — pokaż domyślną
+    setDailyCat(findDailyCategory(cat)?.sub.optional ? DEFAULT_DAILY_CATEGORY : cat);
+    setDailyDate(date);
     setShowDailyCalendar(false);
     setView('menu');
     setShowDaily(true);
@@ -325,7 +340,7 @@ const GameAppInner: React.FC = () => {
     if (dailyLoading) return;
     audioEngine.playUiClick();
     setDailyLoading(true);
-    try { await goDaily(dailyCat, getTodayDate()); } finally { setDailyLoading(false); }
+    try { await goDaily(dailyCat, getTodayDate(), true); } finally { setDailyLoading(false); }
   };
 
   const openDailyCalendar = () => {
@@ -354,13 +369,17 @@ const GameAppInner: React.FC = () => {
     if (!dailyForm.date || !dailyForm.title.trim() || !dailyForm.youtube_url.trim()) {
       setDailyMsg('❌ Wymagane: data, tytuł i link YouTube'); return;
     }
+    // w kategoriach muzycznych bez wykonawcy nie da się wygrać (gra sprawdza tytuł i wykonawcę)
+    if (dailyFormNeedsArtist && !dailyForm.artist.trim()) {
+      setDailyMsg('❌ W tej kategorii wymagany jest wykonawca'); return;
+    }
     setDailySaving(true); setDailyMsg(null);
     try {
       const { error } = await supabase.from('daily_challenges').upsert([{
         date: dailyForm.date,
         category: dailyForm.category,
         title: dailyForm.title.trim(),
-        artist: dailyForm.artist.trim(),
+        artist: dailyFormTitleOnly ? '' : dailyForm.artist.trim(),
         youtube_url: dailyForm.youtube_url.trim(),
         preview_start: Math.max(0, Math.floor(dailyForm.preview_start) || 0),
       }], { onConflict: 'date,category' });
@@ -1105,7 +1124,10 @@ const GameAppInner: React.FC = () => {
     }
 
     if (cleaned.trim().length >= 2) {
-      const evResults = activeEventSlug ? searchEventSongsLocal(cleaned, effectiveCat) : { movies: [], games: [], songs: [] };
+      // Gry i bajki w codziennej grze: podpowiedzi wyłącznie z tabel game_suggestions /
+      // bajki_suggestions (uzupełniasz je ręcznie) — bez piosenek z daily_challenges.
+      const skipEventSongs = activeEventSlug === 'daily' && (effectiveCat === 'Gry' || effectiveCat === 'Bajki');
+      const evResults = activeEventSlug && !skipEventSongs ? searchEventSongsLocal(cleaned, effectiveCat) : { movies: [], games: [], songs: [] };
 
       // Helper: merge + dedupe + RANK by relevance.
       // Kolejnosc: pelna zgodnosc -> poczatek tytulu/wykonawcy -> poczatek ktoregolwiek
@@ -1166,10 +1188,31 @@ const GameAppInner: React.FC = () => {
   const sanitizeGuessForCheck = (input: string): string => input.replace(/\s+/g, ' ').trim();
 
   const [navCooldown, setNavCooldown] = useState(false);
+
+  // Ekran wyniku pokazuje sie z 2-sekundowym opoznieniem po zgadnieciu.
+  // W tym oknie klikniecia w kategorie musza czekac (jak strzalki): bez tego
+  // currentSong zdazy sie zmienic, a "result" pokazal odpowiedz kategorii, w
+  // ktora gracz dopiero kliknal — spoiler i utrata wlasnego wyniku z ekranu.
+  const [resultPending, setResultPending] = useState(false);
+  const resultTimerRef = React.useRef<any>(null);
+  const scheduleResult = React.useCallback(() => {
+    if (resultTimerRef.current) clearTimeout(resultTimerRef.current);
+    setResultPending(true);
+    resultTimerRef.current = setTimeout(() => {
+      resultTimerRef.current = null;
+      setResultPending(false);
+      setView('result');
+    }, 2000);
+  }, []);
+  const cancelPendingResult = React.useCallback(() => {
+    if (resultTimerRef.current) { clearTimeout(resultTimerRef.current); resultTimerRef.current = null; }
+    setResultPending(false);
+  }, []);
   const [calendarMonth, setCalendarMonth] = useState<string>('');
 
   const startEventGame = (eventSlug: string, eventSong: any, challengeNum: number, eventName?: string, force = false) => {
     if ((navCooldown && !force) || !eventSong) return;
+    cancelPendingResult();
     // Never allow a song list from another event context.
     if (activeEventContextSlugRef.current && activeEventContextSlugRef.current !== eventSlug) return;
     setNavCooldown(true); setTimeout(() => setNavCooldown(false), 1500);
@@ -1252,6 +1295,7 @@ const GameAppInner: React.FC = () => {
 
   const startDailyGame = (date: string) => {
     if (navCooldown) return;
+    cancelPendingResult();
     fromXmasRef.current = false;
     fromDailyRef.current = false; setNavCooldown(true); setTimeout(() => setNavCooldown(false), 800);
     clearEventState();
@@ -1273,7 +1317,7 @@ const GameAppInner: React.FC = () => {
     const updatedHistory = [...history, { title: "POMINIĘTO", artist: "", status: 'skipped' as const }];
     setHistory(updatedHistory);
     if (attempt < 5) { setAttempt(prev => prev + 1); setGuessTitle(''); setGuessArtist(''); saveSession('playing', attempt + 1, updatedHistory, feedback, partialPointsEarned); }
-    else { setGameStatus('lost'); saveSession('lost', attempt + 1, updatedHistory, feedback, partialPointsEarned); if (currentSong) recordResultGlobal(currentSong.id, 7); setTimeout(() => setView('result'), 2000); }
+    else { setGameStatus('lost'); saveSession('lost', attempt + 1, updatedHistory, feedback, partialPointsEarned); if (currentSong) recordResultGlobal(currentSong.id, 7); scheduleResult(); }
   };
 
   const handleGuess = () => {
@@ -1301,7 +1345,7 @@ const GameAppInner: React.FC = () => {
       saveSession('won', attempt + 1, finalHistory, { title: true, artist: true }, newPartialPoints);
       if (currentSong) recordResultGlobal(currentSong.id, attempt + 1);
       audioEngine.playUiSuccess(); confetti({ particleCount: 150, spread: 70, origin: { y: 0.6 } });
-      setTimeout(() => setView('result'), 2000); return;
+      scheduleResult(); return;
     }
     const isPartiallyCorrect = isTitleOnlyMode ? false : (isTitleNowCorrect || isArtistNowCorrect);
     const historyDisplay = isTitleOnlyMode
@@ -1310,7 +1354,7 @@ const GameAppInner: React.FC = () => {
     const updatedHistory = [...history, { title: historyDisplay, artist: "", status: (isPartiallyCorrect ? 'partial' : 'wrong') as 'partial' | 'wrong' }];
     setHistory(updatedHistory);
     if (attempt < 5) { setAttempt(prev => prev + 1); setGuessTitle(''); setGuessArtist(''); saveSession('playing', attempt + 1, updatedHistory, updatedFeedback, newPartialPoints); if (!isPartiallyCorrect) audioEngine.playUiError(); }
-    else { setGameStatus('lost'); setStreak(0); saveSession('lost', attempt + 1, updatedHistory, updatedFeedback, newPartialPoints); if (currentSong) recordResultGlobal(currentSong.id, 7); audioEngine.playUiError(); setTimeout(() => setView('result'), 2000); }
+    else { setGameStatus('lost'); setStreak(0); saveSession('lost', attempt + 1, updatedHistory, updatedFeedback, newPartialPoints); if (currentSong) recordResultGlobal(currentSong.id, 7); audioEngine.playUiError(); scheduleResult(); }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => { if (e.key === 'Enter') handleGuess(); };
@@ -1372,11 +1416,15 @@ const GameAppInner: React.FC = () => {
   // zielony = odgadnięte (np. ✓ 2/6), czerwony = nieodgadnięte, żółty = w trakcie.
   const renderDailyCategories = (onPick: (catId: string) => void, showStatus: boolean) => (
     <div className="space-y-2.5 w-full">
-      {DAILY_GROUPS.map(g => (
+      {DAILY_GROUPS.map(g => {
+        // kategorie dodatkowe widać tylko gdy w wybranym dniu dodano do nich piosenkę
+        const visibleSubs = g.subs.filter(sub => !sub.optional || !!dailyData[sub.id]?.rows.some(r => r.date === dailyDate));
+        if (visibleSubs.length === 0) return null;
+        return (
         <div key={g.id}>
           <p className="text-white/40 text-[10px] font-black uppercase tracking-widest mb-1.5 flex items-center gap-1.5"><span>{g.emoji}</span>{g.label}</p>
           <div className="grid grid-cols-3 gap-1.5">
-            {g.subs.map(sub => {
+            {visibleSubs.map(sub => {
               const active = dailyCat === sub.id;
               const r = showStatus ? dailyResult(dailyDate, sub.id) : { status: 'new' as const, attempt: 0 };
               const tone = r.status === 'won' ? 'bg-emerald-600/80 border-emerald-300/50 text-white'
@@ -1385,16 +1433,17 @@ const GameAppInner: React.FC = () => {
                 : active ? `${currentTheme.primary} border-white/30 text-white`
                 : 'bg-white/5 border-white/10 text-white/50 hover:bg-white/10 hover:text-white';
               return (
-                <button key={sub.id} onClick={() => onPick(sub.id)} className={`flex flex-col items-center justify-center gap-0.5 py-2.5 px-1 rounded-xl border text-center transition-all ${tone} ${active ? 'ring-2 ring-white/80 shadow-lg' : ''}`}>
+                <button key={sub.id} disabled={resultPending} onClick={() => { if (!resultPending) onPick(sub.id); }} className={`flex flex-col items-center justify-center gap-0.5 py-2.5 px-1 rounded-xl border text-center transition-all ${tone} ${active ? 'ring-2 ring-white/80 shadow-lg' : ''} ${resultPending ? 'opacity-40 cursor-wait' : ''}`}>
                   <span className="text-lg leading-none">{sub.emoji}</span>
                   <span className="text-[10px] md:text-xs font-black leading-tight">{sub.label}</span>
-                  <span className="text-[9px] font-black leading-none h-3 opacity-90">{r.status === 'won' ? `✓ ${r.attempt}/6` : r.status === 'lost' ? '✗ X/6' : r.status === 'playing' ? '⏳' : (dailyData[sub.id]?.rows.some(x => x.date === dailyDate) ? '▶' : '')}</span>
+                  <span className="text-[9px] font-black leading-none h-3 opacity-90">{r.status === 'won' ? `✓ ${r.attempt} próba` : r.status === 'lost' ? '✗ nie udało się' : r.status === 'playing' ? '⏳' : (dailyData[sub.id]?.rows.some(x => x.date === dailyDate) ? '▶' : '')}</span>
                 </button>
               );
             })}
           </div>
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 
@@ -1555,16 +1604,19 @@ const GameAppInner: React.FC = () => {
                                     </select>
                                   </div>
                                 </div>
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <div className={`grid grid-cols-1 ${dailyFormTitleOnly ? '' : 'sm:grid-cols-2'} gap-2`}>
                                   <div>
-                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Tytuł *</label>
-                                    <input type="text" value={dailyForm.title} onChange={e => setDailyForm(f => ({ ...f, title: e.target.value }))} placeholder="np. Last Christmas" className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
+                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">{dailyForm.category === 'gry' ? 'Nazwa gry *' : dailyForm.category === 'bajki' ? 'Nazwa bajki *' : 'Tytuł *'}</label>
+                                    <input type="text" value={dailyForm.title} onChange={e => setDailyForm(f => ({ ...f, title: e.target.value }))} placeholder={dailyForm.category === 'gry' ? 'np. Minecraft' : dailyForm.category === 'bajki' ? 'np. Król Lew' : 'np. Last Christmas'} className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
                                   </div>
-                                  <div>
-                                    <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Wykonawca</label>
-                                    <input type="text" value={dailyForm.artist} onChange={e => setDailyForm(f => ({ ...f, artist: e.target.value }))} placeholder="np. Wham!" className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
-                                  </div>
+                                  {!dailyFormTitleOnly && (
+                                    <div>
+                                      <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">{dailyFormNeedsArtist ? 'Wykonawca *' : 'Wykonawca (opcjonalnie)'}</label>
+                                      <input type="text" value={dailyForm.artist} onChange={e => setDailyForm(f => ({ ...f, artist: e.target.value }))} placeholder="np. Wham!" className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
+                                    </div>
+                                  )}
                                 </div>
+                                {dailyFormTitleOnly && <p className="text-white/30 text-[9px] -mt-1">Gracz zgaduje tylko nazwę — wykonawca nie jest potrzebny. Podpowiedzi biorą się z {dailyForm.category === 'gry' ? 'tabeli game_suggestions' : 'tabeli bajki_suggestions'} (dopisz tam tytuł ręcznie).</p>}
                                 <div>
                                   <label className="text-white/40 text-[9px] font-bold uppercase tracking-widest block mb-1">Link YouTube *</label>
                                   <input type="text" value={dailyForm.youtube_url} onChange={e => setDailyForm(f => ({ ...f, youtube_url: e.target.value }))} placeholder="https://www.youtube.com/watch?v=..." className="w-full bg-white/5 border border-white/10 rounded-lg py-2.5 px-3 text-white text-sm placeholder:text-white/20 focus:border-amber-400/60 focus:outline-none" />
@@ -1676,7 +1728,7 @@ const GameAppInner: React.FC = () => {
                             : isToday ? `${currentTheme.primary} border-white/50 shadow-[0_0_15px_rgba(255,255,255,0.15)]`
                             : 'bg-white/5 border-white/10 hover:bg-white/10';
                           return (
-                            <button key={t.date} disabled={t.locked} onClick={() => void goDaily(dailyCat, t.date)} className={`relative p-3 md:p-4 rounded-2xl border transition-all flex flex-col items-center ${tone}`}>
+                            <button key={t.date} disabled={t.locked} onClick={() => void goDaily(dailyCat, t.date, true)} className={`relative p-3 md:p-4 rounded-2xl border transition-all flex flex-col items-center ${tone}`}>
                               {t.locked && <Lock size={12} className="text-white/30 absolute top-1.5 right-1.5" />}
                               {isToday && won === 0 && lost === 0 && !t.locked && available > 0 && <div className="absolute -top-1.5 left-1/2 -translate-x-1/2 bg-green-500 text-white text-[6px] font-black px-1.5 py-0.5 rounded-full uppercase z-20 animate-pulse">Dziś</div>}
                               <span className="text-[8px] uppercase font-bold text-white/40">{d.toLocaleDateString('pl-PL', { month: 'short' })}</span>
@@ -2292,7 +2344,7 @@ const GameAppInner: React.FC = () => {
                             <div className="flex items-center gap-2 bg-white/5 p-2 rounded-xl shrink-0">{volume === 0 ? <VolumeX size={14}/> : <Volume2 size={14}/>}<input type="range" min="0" max="1" step="0.01" value={volume} onChange={(e) => updateVolume(parseFloat(e.target.value))} className="w-14 md:w-20 h-1 accent-white" /></div>
                             <div className="flex items-center gap-1.5 shrink-0">
                               {isDailyAdmin && <button onClick={openDailyAdmin} title="Panel administratora" className="bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 px-2.5 py-2 rounded-xl text-sm transition-all">🛠️</button>}
-                              <button onClick={openDailyCalendar} className="flex items-center gap-1.5 bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 px-3 py-2 rounded-xl transition-all"><span className="text-sm">🗓️</span><span className="text-amber-300 text-[10px] md:text-xs font-black uppercase tracking-wider">Kalendarz</span></button>
+                              <button onClick={openDailyCalendar} disabled={resultPending} className={`flex items-center gap-1.5 ${resultPending ? 'opacity-40 cursor-wait' : ''} bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 px-3 py-2 rounded-xl transition-all`}><span className="text-sm">🗓️</span><span className="text-amber-300 text-[10px] md:text-xs font-black uppercase tracking-wider">Kalendarz</span></button>
                             </div>
                           </div>
                           {renderDailyCategories((id) => { void goDaily(id, dailyDate); }, true)}

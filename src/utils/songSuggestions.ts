@@ -192,9 +192,10 @@ async function fetchPool(): Promise<PoolEntry[]> {
     fetchAllPages((from, to) =>
       supabase.from('Piosenki').select('title, artist, category').order('title', { ascending: true }).range(from, to)
     ),
-    // 3) codzienna gra — TYLKO do dziś (przyszłe „na zapas" nie wyciekają); kolumna date nie jest pobierana
+    // 3) codzienna gra — TYLKO do dziś (przyszłe „na zapas" nie wyciekają); kolumna date nie jest pobierana.
+    //    Kategorie gry/bajki są pominięte: ich podpowiedzi to ręcznie uzupełniane game_suggestions / bajki_suggestions.
     fetchAllPages((from, to) =>
-      supabase.from('daily_challenges').select('title, artist').lte('date', today).order('title', { ascending: true }).range(from, to)
+      supabase.from('daily_challenges').select('title, artist').lte('date', today).not('category', 'in', '(gry,bajki)').order('title', { ascending: true }).range(from, to)
     ),
     // 4) utwory z eventów twórcy
     fetchAllPages((from, to) =>
